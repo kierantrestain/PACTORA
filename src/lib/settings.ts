@@ -952,8 +952,7 @@ export async function getOrganizationBranding(
   database?: DbExecutor,
 ): Promise<Branding> {
   const settings = await getOrganizationSettings(organizationId, env, database);
-  const includeOrgParam =
-    isMultiTenantHosted(env) || organizationId !== "org_default";
+  const includeOrgParam = isMultiTenantHosted(env) || !settings.isDefaultInstall;
 
   return buildBranding(settings, {
     organizationId: includeOrgParam ? organizationId : null,

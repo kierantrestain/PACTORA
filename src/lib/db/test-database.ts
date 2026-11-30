@@ -104,7 +104,7 @@ async function installLegacyTestCompatTriggers(pool: pg.Pool): Promise<void> {
       id, slug, name, is_default_install, license_model, plan_tier, entitlement_status
     )
     values ('org_default', 'default', 'PACTORA', true, 'perpetual', 'perpetual', 'active')
-    on conflict (id) do nothing
+    on conflict do nothing
   `);
 
   await pool.query(`

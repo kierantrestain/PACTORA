@@ -159,6 +159,41 @@ async function insertChained(
   const previousHash = previousRow?.rowHash ?? null;
   const rowHash = computeSystemAuditRowHash(previousHash, fields);
 
+  let resolvedOrganizationId: string | null = input.organizationId ?? null;
+
+  if (input.organizationId === undefined) {
+    const scopeUserId = fields.actorUserId ?? fields.targetUserId;
+
+    if (scopeUserId) {
+      const orgResult = await database.query<{ organizationId: string | null }>(
+        `
+          SELECT COALESCE(
+            (SELECT s.active_organization_id
+               FROM public."session" s
+               JOIN public.organization_memberships m
+                 ON m.organization_id = s.active_organization_id
+                AND m.user_id = s."userId"
+              WHERE s."userId" = $1
+              ORDER BY s."updatedAt" DESC
+              LIMIT 1),
+            (SELECT m.organization_id
+               FROM public.organization_memberships m
+              WHERE m.user_id = $1
+              ORDER BY CASE m.role
+                         WHEN 'owner' THEN 0
+                         WHEN 'admin' THEN 1
+                         ELSE 2
+                       END,
+                       m.joined_at ASC
+              LIMIT 1)
+          ) AS "organizationId"
+        `,
+        [scopeUserId],
+      );
+      resolvedOrganizationId = orgResult.rows[0]?.organizationId ?? null;
+    }
+  }
+
   await database.query(
     `
       INSERT INTO system_audit_events (
@@ -180,7 +215,7 @@ async function insertChained(
       fields.createdAt,
       previousHash,
       rowHash,
-      input.organizationId ?? null,
+      resolvedOrganizationId,
     ],
   );
 
