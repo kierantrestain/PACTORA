@@ -1,61 +1,76 @@
-# PACTORA 1.1 build status
+# PACTORA 1.1.0 build status
 
-Recorded on 2026-11-27 in the development container, on branch
-`claude/exciting-bardeen-lcwt8a`. Node.js 22.23 locally (the Docker image and
-Vercel use Node.js 24), PostgreSQL 17 in Docker.
+Recorded on 2026-11-30 for the 1.1.0 release from `main`. Local runs used
+Node.js 22.23 and PostgreSQL 17 in Docker; the Docker image, GitHub Actions
+and Vercel use Node.js 24.
 
-## Quality gates
+## Release gates
 
-| Gate | Result |
-| --- | --- |
-| `npm run typecheck` | Pass |
-| `npm run lint` | Pass: 0 errors, 8 warnings (all pre-existing, none in 1.1 code) |
-| `npm test` | **630 / 630** pass |
-| `npm run test:db` | **474 / 474** pass (461 before 1.1, plus 13 for the email engine and privacy) |
-| `npm run test:e2e` (Playwright, production build) | **25 / 25** pass (2.8 min) |
-| `docker build` | Pass (image `pactora:1.1-test`, built from the committed tree) |
-
-## What each acceptance test covered
-
-| Acceptance test | How it was verified | Result |
+| Gate | Result | Change from the 1.1 baseline (2026-11-27) |
 | --- | --- | --- |
-| Token-free development sign-up | e2e first step: name, email, password only; no token or support field; lands on the dashboard with the checklist | Pass |
-| First-owner concurrency protection | `owner-provisioning.dbtest.ts` (concurrent registrations, one owner); e2e second claim answered 409 `owner_exists` | Pass |
-| Ordinary-user permissions | e2e: a later sign-up gets 403 from admin APIs and is redirected away from admin sections | Pass |
-| Login, invitations, recovery, onboarding without email | e2e sign-up/verify/login; `invitations.dbtest.ts` (link returned when email fails); `manual-signing-link.dbtest.ts` | Pass |
-| SMTP against a real test server | `email/engine.dbtest.ts`: `smtp-server` with STARTTLS and its own CA on 127.0.0.1:2525; messages parsed with `mailparser` (From, To, Reply-To, subject, body) | Pass |
-| Gmail and Microsoft OAuth with authorised accounts | **Not run**: no Google or Microsoft OAuth client credentials in this environment. The Gmail flow (PKCE, state binding, single-use state, `gmail.send`-only scope, token refresh, revoked grant) passes against local stand-ins of Google's endpoints | Blocked externally |
-| Expired tokens, reconnect, revocation, retries, duplicate prevention, mailbox isolation | `email/engine.dbtest.ts` | Pass |
-| Delivery history, personal-data export and erasure | `email/engine.dbtest.ts` (history visibility, export, erasure), `signer-data.test.ts`, `retention-job.test.ts`, `account-purge.dbtest.ts` | Pass |
-| create → edit → send → sign → seal → download → verify | e2e main flow | Pass |
-| Existing documents, agreements and signatures remain valid | Full DB suite on the unchanged schema plus one additive migration; the 1.1 migration applied cleanly to an existing development database holding 1.0 data | Pass |
-| Docker installation, migrations, persistent storage | `docker-compose.selfhost.yml`: 43/43 migrations on first start; `/api/health` ok; owner, envelope and stored PDF survived `up --force-recreate` and `down`/`up` | Pass |
-| Backup restoration | `pg_dump` plus a tar of the files volume restored into a new stack with the same secrets: owner signed in, and the envelope's PDF came back byte-identical (SHA-256 `d3838676948fa0e3…`) | Pass |
-| Desktop and mobile screenshots | 27 screenshots in `docs/pactora/screenshots`, captured from the Docker install and reviewed; defects found were fixed (see below) | Pass |
+| `npm run typecheck` | Pass | — |
+| `npm run lint` | Pass: 0 errors, 8 warnings (pre-existing, `window.location.assign`) | — |
+| `npm test` (unit) | **631 / 631** pass | +1: owner registration decision |
+| `npm run test:db` (PostgreSQL) | **475 / 475** pass | +1: owner claimed on a public deployment with the token |
+| `npm run test:e2e` (Playwright, production build) | **28 / 28** pass (3.0 min) | +3: header layout at 810, 1024 and 1440 px |
+| Production build (`next build`) | Pass, locally and on Vercel | — |
+| `docker build` | Pass | — |
+| Docker self-host verification (`scripts/selfhost-verify.sh`) | Pass, locally and in GitHub Actions | New gate |
+| `npm audit --omit=dev` | 0 vulnerabilities in shipped dependencies | 7 moderate, dev-only (`minimatch` ReDoS via ESLint tooling) |
+| GitHub Actions on `main` | CI (typecheck, lint, unit, build, database, e2e), Self-hosting, CodeQL and Dependency audit pass; Scorecard waits for `main` to become the default branch | First runs ever: no `main` existed before |
+| Production smoke test (`scripts/production-smoke.sh`) | **16 / 16** pass on `https://pactora-indol.vercel.app` | New gate |
 
-## Defects found by browser review and fixed
+No test was skipped, disabled or loosened. The OCSP warning in the e2e log
+is the seal's SSRF guard refusing a revocation lookup to the test CA on
+127.0.0.1, which is the intended behaviour.
 
-- Sign-up error swallowed when the server answered with empty field errors.
-- The Support address label pointed at a wrapper with the same id, so the
-  field had no accessible name.
-- Page titles dropped the organisation name on pages with their own title.
-- New panels used an undefined border token and rendered near-black borders.
-- Editing a team-shared organisation mailbox silently widened it to everyone.
+## Defects found and fixed in this pass
 
-## Live deployment
+| Defect | Fix | Regression test |
+| --- | --- | --- |
+| On a public deployment with a provisioning token (the live Vercel set-up), `/signup` was a dead end; the operator had to hand-craft an API call | The sign-up page asks for the owner setup token; `/api/register` passes it to `completeSetup`, which checks it in constant time under the existing lock. No token configured: still unclaimable from the web | `owner-provisioning.test.ts`, `owner-provisioning.dbtest.ts`, live smoke test |
+| Tablets (768 to 1023 px): the workspace navigation overflowed and the account button wrapped onto its own row | Full navigation from 1024 px; tablets use the scrolling navigation | `e2e/workspace-header.spec.ts` |
+| `email/engine.dbtest.ts` failed on GitHub's runners (11 tests): it connected to `localhost`, which resolves to `::1` there, while its SMTP server listened on 127.0.0.1 only | Test server listens dual-stack, IPv4 fallback | The suite itself, in CI |
+| Docker installs never ran the email retry or daily jobs | `scheduler` service in `docker-compose.selfhost.yml` | `scripts/selfhost-verify.sh` (checks it is running and the job answers) |
+| No backup or restore tooling for Docker installs, only prose | `scripts/selfhost-backup.sh`, `scripts/selfhost-restore.sh` with a SHA-256 manifest | `scripts/selfhost-verify.sh` |
 
-- `https://pactora-indol.vercel.app` was checked from this container: it
-  answers publicly (HTTP 307 to `/setup`, no Vercel Authentication challenge),
-  so it is **not** behind deployment protection, and it still runs pre-1.1
-  code that has never been set up.
-- No Vercel CLI or token is available here, so a deployment could not be
-  triggered or inspected directly. Pushing the branch triggers Vercel's Git
-  integration if it is connected; see `RELEASE_REPORT.md` for the steps.
+## Self-hosting verification (Docker)
+
+`scripts/selfhost-verify.sh`, run locally and by `.github/workflows/selfhost.yml`:
+
+1. Clean install with generated secrets; `/api/health` ok.
+2. Owner created inside the container with `npm run owner:provision`; signed in.
+3. A PDF stored as a draft envelope; its SHA-256 recorded.
+4. Scheduler running; the email job answers with the cron secret.
+5. `down` and `up` with volumes kept: signed in again, same document bytes.
+6. `scripts/selfhost-backup.sh`; the first install destroyed with its volumes.
+7. `scripts/selfhost-restore.sh` into a new install with the same secrets:
+   signed in, document SHA-256 identical (`dd2cb826…9b649b2c` in the local run).
+
+## Live deployment (Vercel and Neon)
+
+| Item | Result |
+| --- | --- |
+| Project | `pactora` (team `kierantrestain-9646's projects`), Git-connected to this repository |
+| Production URL | `https://pactora-indol.vercel.app`, public (Vercel Authentication covers previews and deployment URLs only), so signers need no Vercel account |
+| Deployed commit | `main` at the release commit, built as a production deployment (see the release notes for the deployment ID) |
+| Database | Existing Neon database reused. The production build applied exactly the three additive 1.1 migrations (`applied 3 of 43`); the 1.0 schema's 40 were already present. The new audit-event constraint was checked to be a strict superset of the old one before deploying |
+| Storage | Existing Vercel Blob store, private access (`BLOB_ACCESS = "private"`) |
+| Secrets | `BETTER_AUTH_SECRET`, `SETUP_TOKEN`, database and Blob variables unchanged; values were never read |
+| Scheduled jobs | Vercel Cron: retention, backup, webhooks, and the email retry job (daily on this plan) |
+| Smoke test | 16 / 16 (above) |
+| Owner account | Not created: the production database has no accounts yet. The owner creates it at `/signup` with `SETUP_TOKEN` (see `RELEASE_REPORT.md`) |
+
+Signed-in flows (document creation, sending, signing, retrieval) were not run
+against production, because that needs the owner account, which only the
+project owner should create. The same build passes them in the e2e suite, and
+`SMOKE_EMAIL=… SMOKE_PASSWORD=… scripts/production-smoke.sh` runs the signed-in
+checks once the owner exists.
 
 ## Environment notes
 
-- Inside the sandboxed Docker network the containers have no internet, so the
-  self-host test ran with `PASSWORD_BREACH_CHECK=off`. A normal server keeps
-  the breach check on.
-- The Docker build in this container used `--network host` and the proxy CA as
-  a build secret; an ordinary build needs neither.
+- The sandbox's Docker build used `--network host` and the proxy CA as a
+  build secret; GitHub Actions builds with neither.
+- `PASSWORD_BREACH_CHECK=off` in the self-host verification, because a CI
+  runner or sandbox may not reach api.pwnedpasswords.com. Real installs keep
+  it on.

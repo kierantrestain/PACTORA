@@ -25,6 +25,11 @@ release says when it does.
 - The setup page now leads to sign-up. Technical email and domain settings moved to Advanced Administration.
 - Signer data exports and erasure, and closed-account purges, include the email delivery log.
 
+### Fixed
+
+- Tablets (768 to 1023 pixels wide): the workspace navigation no longer overflows and pushes the account button onto its own row.
+- The SMTP engine's database tests pass on hosts where `localhost` resolves to IPv6 first, as on GitHub's runners.
+
 ### Removed
 
 - Vercel BotID.

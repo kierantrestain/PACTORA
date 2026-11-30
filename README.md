@@ -216,14 +216,23 @@ DocuSign's figures are its US list prices for annual plans in November 2026: $30
 1. **Click Deploy to Vercel** above, and sign in to Vercel. It copies PACTORA into your GitHub account and builds your site from that copy.
 2. **Add the three things Vercel offers to create**, each on a free plan: [Resend](https://resend.com) for email, a [Neon](https://neon.com) Postgres database, and a private [Vercel Blob](https://vercel.com/docs/vercel-blob) store.
 3. **Click Deploy.** The build creates the database tables by itself. If Vercel stops with "One or more integration resources failed to provision", nothing is wrong with your copy: Resend was still checking its domain. Wait a minute or two, refresh the page, and click **Redeploy**. See [If the first deployment fails](docs/self-hosting.md#if-the-first-deployment-fails).
-4. **Open your new site.** Name your organization, give the email address people should write to for help, and create the first account, which is the administrator.
-5. **Set up the address you send from.** Under Settings, Advanced Administration, enter an address at your own domain. The site lists the DNS records to add and checks them for you.
+4. **Create the owner.** The production site is public, so it cannot be claimed from the web without a token. In Vercel, Settings, Environment Variables, add `OWNER_PROVISIONING_TOKEN` with a long random value, redeploy, then open `/signup` on your site and enter your name, email, a password and that token. You land on the dashboard as the owner. (Or run `npm run owner:provision` with the database URL; see [Lock down a new install](docs/self-hosting.md#lock-down-a-new-install).)
+5. **Optional: email.** Nothing is needed to start: without a mailbox, you copy each signer's link. Connect your own mailbox (Gmail, Microsoft 365, Outlook, Zoho, Yahoo, iCloud or any SMTP server) under Settings, Email & Integrations, or set up a sending domain for Resend under Settings, Advanced Administration.
 
 **Taking new versions.** Settings, PACTORA, **Check for updates** tells you when a new release is out and what is in it. A workflow that comes with your copy then opens a pull request with the release in your GitHub repository; merge it and Vercel deploys the update. See [Keep your install up to date](docs/self-hosting.md#keep-your-install-up-to-date).
 
 **Deploying with an AI agent.** An agent that can use your browser can do all of this for you. Point it at [docs/deploy-with-an-agent.md](docs/deploy-with-an-agent.md), which lists every screen, what to choose, what to ask you, and how to retry.
 
-There is nothing to type in Vercel and no terminal to open. Until step 5 is done, email reaches only the address on your Resend account, so you can try the whole product straight away by sending a document to yourself. The [self-hosting guide](docs/self-hosting.md) covers your own domain, locking down a new install, keeping it up to date, running in the EU, and every optional setting.
+There is no terminal to open. Until a mailbox or sending domain is set up, Resend email reaches only the address on your Resend account, so you can try the whole product straight away by sending a document to yourself. The [self-hosting guide](docs/self-hosting.md) covers your own domain, locking down a new install, keeping it up to date, running in the EU, and every optional setting.
+
+### Run it on your own server (Docker)
+
+```bash
+cp .env.selfhost.example .env.selfhost   # set POSTGRES_PASSWORD, BETTER_AUTH_SECRET, APP_URL, OWNER_PROVISIONING_TOKEN
+docker compose -f docker-compose.selfhost.yml --env-file .env.selfhost up -d --build --wait
+```
+
+PostgreSQL, private document storage and the background jobs are included; nothing calls home. HTTPS, backups, restore, upgrades and rollback: [Run it with Docker](docs/self-hosting.md#run-it-with-docker).
 
 ### Try it on your computer
 

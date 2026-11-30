@@ -56,19 +56,17 @@ Click **Deploy** and wait for the result. It usually takes two to four minutes.
 
 ## 5. Open the new site
 
-Open the production address (`https://<project>.vercel.app`, or the "Visit" link). Do this straight away: a new install belongs to whoever opens it first.
+Open the production address (`https://<project>.vercel.app`, or the "Visit" link). A public production site cannot be claimed from the web without the owner setup token, so nobody can take it before the person does.
 
-- **It opens on `/setup`.** Go to step 6.
+- **It opens on the sign-up page, "Owner account not set up yet".** Go to step 6.
 - **It says to connect a database.** Neon was not connected when the site was built. In the project, open **Storage**, connect the Neon database to the project for Production, then redeploy (step 4.3) and reload the site.
 
-## 6. Set the site up
+## 6. Create the owner
 
-On the setup page:
-
-1. Enter the **organization's name** and the **support email address**.
-2. **Send email from** is filled in from what the site knows, usually `notifications@sign.<their domain>`. Check it against the domain the person gave you, and correct it if needed. If the person wants to try email before the domain is verified, clear it instead; it can be set later under Settings, Advanced Administration.
-3. Enter the **administrator's name** and **email**. Let the person type the password, or use their password manager if they told you to. Never make one up and keep it.
-4. Finish setup. You are signed in as the administrator.
+1. In the project, open **Settings, Environment Variables** and add `OWNER_PROVISIONING_TOKEN` for Production, with a long random value (for example the output of `openssl rand -hex 24`). Give the value to the person; do not keep it.
+2. Redeploy (step 4.3) and open `/signup` on the site. It now reads "Create your workspace" and asks for an owner setup token.
+3. Enter the **administrator's name** and **email**, and the token. Let the person type the password, or use their password manager if they told you to. Never make one up and keep it.
+4. Create the account. You are signed in as the owner, on the dashboard. The workspace name, support address and sending address are optional and live under Settings; the dashboard's Getting Started list points to them. Once the owner exists the token can be deleted.
 
 ## 7. Check email
 
@@ -88,7 +86,7 @@ Tell the person:
 - whether email is verified, and any DNS records they still have to add,
 - anything you could not do, and why.
 
-Then point them to the [self-hosting guide](self-hosting.md) for their own web address, `SETUP_TOKEN`, the "Needs Attention" badge on database variables, and keeping the install up to date.
+Then point them to the [self-hosting guide](self-hosting.md) for their own web address, the owner setup token, the "Needs Attention" badge on database variables, and keeping the install up to date.
 
 ## Rules for the agent
 
