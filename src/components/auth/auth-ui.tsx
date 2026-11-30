@@ -130,7 +130,7 @@ type TextFieldProps = {
   name: string;
   onChange?: ChangeEventHandler<HTMLInputElement>;
   readOnly?: boolean;
-  type?: "email" | "text";
+  type?: "email" | "password" | "text";
   value: string;
 };
 

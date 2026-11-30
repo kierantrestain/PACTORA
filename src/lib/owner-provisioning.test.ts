@@ -4,6 +4,7 @@ import { test } from "node:test";
 import type { DbPool } from "./db/connection.ts";
 import {
   allowsTokenFreeFirstOwner,
+  decideOwnerRegistration,
   readOwnerProvisioningToken,
   resolveOwnerProvisioning,
 } from "./owner-provisioning.ts";
@@ -200,4 +201,45 @@ test("a wrong provisioning token is refused on a public deployment", async () =>
     (error: unknown) => error instanceof SetupError && error.statusCode === 403,
   );
   assert.deepEqual(created, []);
+});
+
+// Regression (1.1.0): a public deployment with a provisioning token used to
+// leave its operator on a dead-end "Owner account not set up yet" page. The
+// sign-up page now takes the token; the decision below gates that request.
+test("owner registration on a public deployment needs the operator's token", () => {
+  const open = resolveOwnerProvisioning({ NODE_ENV: "development" });
+
+  assert.deepEqual(decideOwnerRegistration(open, undefined), {
+    allowed: true,
+    setupToken: "waived",
+    via: "local",
+  });
+
+  const withToken = resolveOwnerProvisioning({
+    ...PUBLIC_VERCEL_PRODUCTION,
+    SETUP_TOKEN: "operator-token",
+  });
+
+  for (const missing of [undefined, "", "   ", 42, "x".repeat(513)]) {
+    assert.deepEqual(decideOwnerRegistration(withToken, missing), {
+      allowed: false,
+      tokenAccepted: true,
+    });
+  }
+
+  // Passed on for completeSetup to compare in constant time; any non-empty
+  // value goes through, so a wrong token is refused there, not here.
+  assert.deepEqual(decideOwnerRegistration(withToken, " a guess "), {
+    allowed: true,
+    setupToken: "required-when-set",
+    token: "a guess",
+    via: "token",
+  });
+
+  const noToken = resolveOwnerProvisioning(PUBLIC_VERCEL_PRODUCTION);
+
+  assert.deepEqual(decideOwnerRegistration(noToken, "operator-token"), {
+    allowed: false,
+    tokenAccepted: false,
+  });
 });

@@ -184,6 +184,51 @@ test("an unauthorised visitor cannot claim a public deployment", async () => {
   assert.deepEqual(await roles(), []);
 });
 
+test("the operator claims a public deployment from the web with the provisioning token", async () => {
+  const created: string[] = [];
+  const env = {
+    ...PUBLIC_ENV,
+    OWNER_PROVISIONING_TOKEN: "operator-only-token",
+  };
+  const input = {
+    email: "operator@pactora.test",
+    fullName: "Operator",
+    password: "a long enough passphrase",
+  };
+  const options = {
+    createAdminAccount: accountCreator(created),
+    database,
+    env,
+    setupToken: "required-when-set" as const,
+  };
+
+  await assert.rejects(
+    completeSetup({ ...input, setupToken: "not the token" }, options),
+    (error: unknown) =>
+      error instanceof SetupError &&
+      error.statusCode === 403 &&
+      error.fieldErrors.setupToken !== undefined,
+  );
+  assert.deepEqual(created, []);
+
+  // "waived" is never honoured on a public deployment, token or not.
+  await assert.rejects(
+    completeSetup(input, { ...options, setupToken: "waived" }),
+    (error: unknown) => error instanceof SetupError && error.statusCode === 403,
+  );
+  assert.deepEqual(created, []);
+
+  const result = await completeSetup(
+    { ...input, setupToken: "operator-only-token" },
+    options,
+  );
+
+  assert.equal(result.mode, "create");
+  assert.deepEqual(await roles(), [
+    { email: "operator@pactora.test", role: "admin" },
+  ]);
+});
+
 test("the operator provisions the owner from the command line", async () => {
   const result = await provisionOwner(
     {

@@ -48,7 +48,7 @@ type SignupShellProps = {
   sso?: SsoOption | null;
 };
 
-type Values = { email: string; name: string; password: string };
+type Values = { email: string; name: string; password: string; token: string };
 type Errors = Partial<Record<keyof Values, string>>;
 
 export function SignupShell({
@@ -78,6 +78,22 @@ export function SignupShell({
         </AuthCard>
       );
     case "provisioning-required":
+      // A public deployment whose operator set a provisioning token: the
+      // operator creates the owner here by entering it. Nobody else knows it.
+      if (registration.tokenAccepted) {
+        return (
+          <SignupForm
+            emailConnected={emailConnected}
+            firstOwner
+            oauthProviders={oauthProviders}
+            ownerToken
+            passwordSignIn
+            signupRule={null}
+            sso={sso}
+          />
+        );
+      }
+
       return (
         <AuthCard
           description="This deployment's owner account is created by the person who operates it, not from this page."
@@ -118,6 +134,7 @@ export function SignupShell({
           emailConnected={emailConnected}
           firstOwner={registration.view === "first-owner"}
           oauthProviders={oauthProviders}
+          ownerToken={false}
           passwordSignIn={passwordSignIn || !sso}
           signupRule={
             registration.view === "standard" ? registration.signupRule : null
@@ -132,6 +149,7 @@ function SignupForm({
   emailConnected,
   firstOwner: initiallyFirstOwner,
   oauthProviders,
+  ownerToken,
   passwordSignIn,
   signupRule,
   sso,
@@ -139,6 +157,8 @@ function SignupForm({
   emailConnected: boolean;
   firstOwner: boolean;
   oauthProviders: OAuthProviders | null;
+  /** Ask for the operator's provisioning token (public deployments). */
+  ownerToken: boolean;
   passwordSignIn: boolean;
   signupRule: string | null;
   sso: SsoOption | null;
@@ -149,6 +169,7 @@ function SignupForm({
     email: "",
     name: "",
     password: "",
+    token: "",
   });
   const [errors, setErrors] = useState<Errors>({});
   const [banner, setBanner] = useState<string | null>(null);
@@ -173,6 +194,10 @@ function SignupForm({
       password: input.password,
     });
     const next: Errors = {};
+
+    if (ownerToken && firstOwner && input.token.length === 0) {
+      next.token = "Enter the owner setup token";
+    }
 
     if (result.success) {
       return next;
@@ -202,6 +227,7 @@ function SignupForm({
           email: input.email,
           name: input.name,
           password: input.password,
+          ...(ownerToken ? { provisioningToken: input.token } : {}),
         }),
         headers: { "content-type": "application/json" },
         method: "POST",
@@ -229,6 +255,15 @@ function SignupForm({
     if (response.status === 409 && payload?.code === "owner_exists") {
       setFirstOwner(false);
       return "fall";
+    }
+
+    if (payload?.code === "invalid_provisioning_token") {
+      setErrors({
+        token:
+          payload.fieldErrors?.provisioningToken ??
+          "This is not the owner setup token for this site",
+      });
+      return "done";
     }
 
     if (payload?.code === "provisioning_required") {
@@ -301,6 +336,7 @@ function SignupForm({
       email: values.email.trim(),
       name: values.name.trim(),
       password: values.password,
+      token: values.token.trim(),
     };
     const nextErrors = validate(input);
 
@@ -328,7 +364,11 @@ function SignupForm({
   }
 
   if (blocked === "provisioning") {
-    return <SignupShell registration={{ view: "provisioning-required" }} />;
+    return (
+      <SignupShell
+        registration={{ tokenAccepted: false, view: "provisioning-required" }}
+      />
+    );
   }
 
   if (sentTo) {
@@ -338,7 +378,7 @@ function SignupForm({
         emailConnected={emailConnected}
         onStartOver={() => {
           setSentTo(null);
-          setValues((current) => ({ ...current, password: "" }));
+          setValues((current) => ({ ...current, password: "", token: "" }));
         }}
       />
     );
@@ -350,9 +390,11 @@ function SignupForm({
   return (
     <AuthCard
       description={
-        firstOwner
-          ? "You're the first one here, so this account will own the workspace."
-          : (signupRule ?? undefined)
+        firstOwner && ownerToken
+          ? "This account will own the workspace. Because this deployment is public, enter the owner setup token from its hosting settings to prove you operate it."
+          : firstOwner
+            ? "You're the first one here, so this account will own the workspace."
+            : (signupRule ?? undefined)
       }
       footer={
         <p>
@@ -411,6 +453,19 @@ function SignupForm({
             onChange={update("password")}
             value={values.password}
           />
+          {ownerToken && firstOwner ? (
+            <TextField
+              autoComplete="off"
+              disabled={busy}
+              error={errors.token}
+              hint="The OWNER_PROVISIONING_TOKEN (or SETUP_TOKEN) environment variable. Only the people who run this deployment can see it."
+              label="Owner setup token"
+              name="provisioningToken"
+              onChange={update("token")}
+              type="password"
+              value={values.token}
+            />
+          ) : null}
           <SubmitButton busy={busy} busyLabel="Creating account…">
             Create account
           </SubmitButton>

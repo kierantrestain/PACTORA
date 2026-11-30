@@ -3,7 +3,10 @@ import { NextResponse } from "next/server";
 
 import { getAuth } from "@/lib/auth/server";
 import { runAsSetup } from "@/lib/auth/setup-context";
-import { resolveOwnerProvisioning } from "@/lib/owner-provisioning";
+import {
+  decideOwnerRegistration,
+  resolveOwnerProvisioning,
+} from "@/lib/owner-provisioning";
 import { logRouteError, logSecurityEvent } from "@/lib/security/logging";
 import {
   applyRateLimit,
@@ -12,8 +15,10 @@ import {
 import { getClientIpAddress, getRequestPathname } from "@/lib/security/request";
 import { completeSetup, SetupError } from "@/lib/setup";
 
-// Token-free registration of the first owner, on an empty database, where
-// resolveOwnerProvisioning finds the deployment access-protected. Everything
+// Registration of the first owner, on an empty database: token-free where
+// resolveOwnerProvisioning finds the deployment access-protected or local,
+// and on a public deployment only with the operator's provisioning token
+// (OWNER_PROVISIONING_TOKEN, or the older SETUP_TOKEN). Everything
 // that decides who wins happens in completeSetup: one transaction, under an
 // advisory lock, after the state has been read again. Everyone after the
 // owner signs up through Better Auth as an ordinary user.
@@ -84,31 +89,36 @@ export async function POST(request: Request) {
     );
   }
 
-  const provisioning = resolveOwnerProvisioning();
+  const body = (await request.json().catch(() => null)) as Record<
+    string,
+    unknown
+  > | null;
+  const decision = decideOwnerRegistration(
+    resolveOwnerProvisioning(),
+    body?.provisioningToken,
+  );
 
-  if (provisioning.mode !== "first-owner-open") {
+  if (!decision.allowed) {
     logSecurityEvent("warn", {
       category: "owner_claim_refused",
       ipAddress,
       message:
-        "Token-free owner registration was refused on a deployment that is not access-protected.",
+        "Owner registration without a valid provisioning token was refused on a deployment that is not access-protected.",
       path: getRequestPathname(request),
     });
 
     return NextResponse.json(
       {
         code: "provisioning_required",
-        error:
-          "This workspace's owner account is created by its operator. Ask them for an invitation.",
+        error: decision.tokenAccepted
+          ? "Enter this deployment's owner setup token."
+          : "This workspace's owner account is created by its operator. Ask them for an invitation.",
+        tokenAccepted: decision.tokenAccepted,
       },
       { status: 403 },
     );
   }
 
-  const body = (await request.json().catch(() => null)) as Record<
-    string,
-    unknown
-  > | null;
   const name = typeof body?.name === "string" ? body.name : body?.fullName;
 
   try {
@@ -118,8 +128,14 @@ export async function POST(request: Request) {
         fullName: name,
         organizationName: body?.organizationName,
         password: body?.password,
+        ...(decision.via === "token" ? { setupToken: decision.token } : {}),
       },
-      { createAdminAccount: createOwnerAccount, setupToken: "waived" },
+      decision.setupToken === "waived"
+        ? { createAdminAccount: createOwnerAccount, setupToken: "waived" }
+        : {
+            createAdminAccount: createOwnerAccount,
+            setupToken: "required-when-set",
+          },
     );
 
     if (result.mode !== "create") {
@@ -132,7 +148,7 @@ export async function POST(request: Request) {
     logSecurityEvent("info", {
       category: "owner_registered",
       ipAddress,
-      message: `First owner registered (${provisioning.reason}).`,
+      message: `First owner registered (${decision.via}).`,
       path: getRequestPathname(request),
       userId: result.userId,
     });
@@ -163,6 +179,20 @@ export async function POST(request: Request) {
             error: "This workspace already has an owner.",
           },
           { status: 409 },
+        );
+      }
+
+      if (error.statusCode === 403 && error.fieldErrors.setupToken) {
+        return NextResponse.json(
+          {
+            code: "invalid_provisioning_token",
+            error: "That owner setup token is not correct.",
+            fieldErrors: {
+              provisioningToken:
+                "This is not the owner setup token for this site",
+            },
+          },
+          { status: 403 },
         );
       }
 

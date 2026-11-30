@@ -89,9 +89,48 @@ export function allowsTokenFreeFirstOwner(
   return resolveOwnerProvisioning(env).mode === "first-owner-open";
 }
 
+export type OwnerRegistrationDecision =
+  | { allowed: true; setupToken: "waived"; via: "local" | "access-protected" }
+  | {
+      allowed: true;
+      setupToken: "required-when-set";
+      token: string;
+      via: "token";
+    }
+  | { allowed: false; tokenAccepted: boolean };
+
+/**
+ * Whether a request to register the first owner from the sign-up page may
+ * go ahead. Token-free where the deployment is access-protected or local;
+ * on a public deployment only with the operator's provisioning token, which
+ * completeSetup then checks in constant time. Without a configured token a
+ * public deployment cannot be claimed from the web at all.
+ */
+export function decideOwnerRegistration(
+  provisioning: OwnerProvisioningMode,
+  providedToken: unknown,
+): OwnerRegistrationDecision {
+  if (provisioning.mode === "first-owner-open") {
+    return { allowed: true, setupToken: "waived", via: provisioning.reason };
+  }
+
+  const token = typeof providedToken === "string" ? providedToken.trim() : "";
+
+  if (!provisioning.tokenAccepted || token.length === 0 || token.length > 512) {
+    return { allowed: false, tokenAccepted: provisioning.tokenAccepted };
+  }
+
+  return {
+    allowed: true,
+    setupToken: "required-when-set",
+    token,
+    via: "token",
+  };
+}
+
 export type RegistrationView =
   | { view: "first-owner" }
-  | { view: "provisioning-required" }
+  | { view: "provisioning-required"; tokenAccepted: boolean }
   | { view: "standard"; signupRule: string | null }
   | { view: "invitation-only" }
   | { view: "unavailable"; reason: "no_database" | "unmigrated" };
@@ -108,9 +147,14 @@ export async function getRegistrationView(
     }
 
     if (state.status === "fresh") {
-      return allowsTokenFreeFirstOwner(env)
+      const provisioning = resolveOwnerProvisioning(env);
+
+      return provisioning.mode === "first-owner-open"
         ? { view: "first-owner" }
-        : { view: "provisioning-required" };
+        : {
+            tokenAccepted: provisioning.tokenAccepted,
+            view: "provisioning-required",
+          };
     }
 
     const settings = await getSettings(env);
