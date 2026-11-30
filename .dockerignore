@@ -10,3 +10,4 @@ e2e
 !.env.example
 *.log
 docs/images
+backups

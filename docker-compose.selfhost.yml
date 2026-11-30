@@ -25,6 +25,7 @@ services:
 
   app:
     build: .
+    image: ${PACTORA_IMAGE:-pactora:local}
     restart: unless-stopped
     depends_on:
       db:
@@ -43,6 +44,10 @@ services:
       # SSO proxy): the first person to sign up becomes the owner. Otherwise
       # create the owner with: docker compose exec app npm run owner:provision
       PACTORA_ACCESS_PROTECTED: ${PACTORA_ACCESS_PROTECTED:-}
+      # Or set a long random token and create the owner at /signup with it.
+      OWNER_PROVISIONING_TOKEN: ${OWNER_PROVISIONING_TOKEN:-}
+      # Optional: the scheduled jobs authenticate with it when it is set.
+      CRON_SECRET: ${CRON_SECRET:-}
       EMAIL_DRIVER: ${EMAIL_DRIVER:-}
       # New passwords are checked against known breaches at
       # api.pwnedpasswords.com. Set "off" only on a network without it.
@@ -51,6 +56,21 @@ services:
       STORAGE_LOCAL_DIR: /data/storage
     volumes:
       - pactora-files:/data
+
+  # Email retries every five minutes; cleanup, webhook retries and the
+  # backup check daily. Same image as the app, so nothing else is pulled.
+  scheduler:
+    image: ${PACTORA_IMAGE:-pactora:local}
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      CRON_SECRET: ${CRON_SECRET:-}
+    command: ["node", "scripts/selfhost-scheduler.mjs"]
+    healthcheck:
+      disable: true
 
 volumes:
   pactora-db:

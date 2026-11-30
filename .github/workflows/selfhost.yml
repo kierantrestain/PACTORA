@@ -1,0 +1,27 @@
+name: Self-hosting
+
+# The Docker path a customer follows: build the image, clean install, owner
+# provisioning, a stored document, a full restart, backup, and a restore
+# into a new install that must return the same document byte for byte.
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: selfhost-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  docker:
+    name: Docker install, restart, backup and restore
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - run: scripts/selfhost-verify.sh

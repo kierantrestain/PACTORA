@@ -28,3 +28,6 @@ playwright-report/
 # Claude Code
 .claude/
 
+
+# Self-host backups (scripts/selfhost-backup.sh)
+/backups

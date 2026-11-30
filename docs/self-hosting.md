@@ -59,13 +59,13 @@ Add your domain to the project in Vercel (Settings, Domains), then deploy once m
 Nobody can make themselves the owner (the first administrator) of a public deployment from the web. Choose one of these:
 
 - **Development and testing deployments.** Turn on [Vercel Authentication](https://vercel.com/docs/deployment-protection/methods-to-protect-deployments/vercel-authentication) for the deployment (Settings, Deployment Protection), so only your Vercel team can open it, then add `PACTORA_ACCESS_PROTECTED=1` and redeploy. The first person to create an account at `/signup` becomes the owner, with no token. Make sure the protection covers the URL you use: Vercel's Standard Protection leaves the production domain public.
-- **Production.** Create the owner with the database credentials, from your own machine:
+- **Production** (public, so that signers without a Vercel account can open their links). Either set `OWNER_PROVISIONING_TOKEN` (or the older `SETUP_TOKEN`) to a long random value in the project's environment variables and redeploy, then open `/signup` and enter it with your name, email and password; the token is visible only to people who can read the project's settings. Or create the owner with the database credentials, from your own machine:
 
   ```bash
   DATABASE_URL=<the database URL> npm run owner:provision -- --email you@company.com --name "Your Name"
   ```
 
-  The password is read from `OWNER_PASSWORD` or typed at a hidden prompt. For scripted installs, `OWNER_PROVISIONING_TOKEN` (or the older `SETUP_TOKEN`) lets `POST /api/setup` create the owner with that token instead.
+  The password is read from `OWNER_PASSWORD` or typed at a hidden prompt. Once the owner exists, the token has no further use and can be removed.
 
 Local development (`npm run dev`) needs neither: the first account registered becomes the owner.
 
@@ -351,18 +351,64 @@ Sign-in, sign-up, password reset, verification email, registration, invitations 
 
 ## Run it with Docker
 
-`docker-compose.selfhost.yml` runs the whole product: the app, PostgreSQL 17, and a private volume for documents. It needs no subscription, licence server or outside service.
+`docker-compose.selfhost.yml` runs the whole product: the app, PostgreSQL 17, a private volume for documents, and a small scheduler for the background jobs. It needs no subscription, licence server or outside service, and nothing in it calls home.
 
 ```bash
 cp .env.selfhost.example .env.selfhost   # fill in POSTGRES_PASSWORD, BETTER_AUTH_SECRET and APP_URL
-docker compose -f docker-compose.selfhost.yml --env-file .env.selfhost up -d --build
+docker compose -f docker-compose.selfhost.yml --env-file .env.selfhost up -d --build --wait
+curl -s http://localhost:8080/api/health   # {"status":"ok",...}
 ```
 
-- Migrations run on every start; they only apply what is new, so upgrading is `git pull` and the same command again.
-- Documents, signed PDFs and certificates live in the `pactora-files` volume (`/data/storage`), the database in `pactora-db`. Back up both, together with `BETTER_AUTH_SECRET` (it decrypts the seal key and saved mailbox credentials). `/data/storage` can also be any mounted filesystem, such as NFS or an S3 bucket mounted with rclone; PACTORA itself talks to local disk or Vercel Blob.
-- The first owner: with `PACTORA_ACCESS_PROTECTED=1` (only behind your own VPN or SSO proxy) the first person to sign up becomes the owner. Otherwise create the owner from the server: `docker compose -f docker-compose.selfhost.yml exec app npm run owner:provision -- --email you@company.com --name "Your Name"`.
-- `/api/health` reports whether the app can reach its database; the image's health check uses it.
-- Schedule `/api/internal/retention`, `/api/internal/webhooks` and `/api/internal/email` (email retries) with your own scheduler, every few minutes for the email job.
+`scripts/selfhost-verify.sh` runs this whole path (install, owner, a stored document, restart, backup, restore into a fresh install) on a throwaway copy, and CI runs it on every change.
+
+### Create the owner
+
+Pick one:
+
+- **Owner setup token** (simplest on a public server): set `OWNER_PROVISIONING_TOKEN` in `.env.selfhost` to a long random value (`openssl rand -hex 24`), restart, open `/signup` and enter it with your name, email and password. Without the token, nobody can claim the install from the web.
+- **From the server:** `docker compose -f docker-compose.selfhost.yml --env-file .env.selfhost exec -e OWNER_PASSWORD='…' app npm run owner:provision -- --email you@company.com --name "Your Name"` (leave out `-e OWNER_PASSWORD` to be asked for it).
+- **Behind your own access gate** (VPN, SSO proxy) only: `PACTORA_ACCESS_PROTECTED=1`, and the first person to sign up becomes the owner.
+
+### HTTPS and a reverse proxy
+
+Put the app behind a TLS-terminating reverse proxy and set `APP_URL` to the public `https://` address (outside `localhost`, PACTORA refuses a plain `http://` address in production). With [Caddy](https://caddyserver.com), which fetches and renews certificates itself:
+
+```
+sign.yourcompany.com {
+    reverse_proxy 127.0.0.1:8080
+    request_body {
+        max_size 25MB
+    }
+}
+```
+
+With nginx, proxy to `127.0.0.1:8080`, pass `Host`, `X-Forwarded-For` and `X-Forwarded-Proto`, and set `client_max_body_size 25m;`. Bind the app to the loopback address (`PACTORA_PORT=127.0.0.1:8080`) so it is reachable only through the proxy.
+
+### Background jobs
+
+The `scheduler` service calls the app's jobs on a timer: email retries every five minutes; retention cleanup, webhook retries and the backup check once a day. Set `CRON_SECRET` to make those calls authenticated; without it they still run, rate limited.
+
+### Back up and restore
+
+```bash
+scripts/selfhost-backup.sh                 # writes backups/pactora-<time>/
+scripts/selfhost-restore.sh backups/pactora-20261130T120000Z
+```
+
+A backup is the database (`pg_dump`), the files volume, and a SHA-256 manifest the restore checks first. It does **not** contain `BETTER_AUTH_SECRET`: store that (and `EMAIL_CREDENTIALS_KEY`, if set) separately and safely. It decrypts the seal key and saved mailbox credentials, and a restore needs the same value. Restoring onto a new server is: clone the repository at the same release, copy `.env.selfhost`, run the restore script. Copy backups off the server, and test a restore now and then.
+
+### Upgrade and roll back
+
+1. Back up first: `scripts/selfhost-backup.sh`.
+2. Fetch the new release: `git fetch --tags && git checkout v1.1.0` (or the release you want).
+3. `docker compose -f docker-compose.selfhost.yml --env-file .env.selfhost up -d --build --wait`. Migrations run when the app starts; they only apply what is new.
+4. Check `/api/health` and sign in.
+
+To roll back, check out the previous release and restore the backup from step 1 with `scripts/selfhost-restore.sh`. Database migrations only move forward, so running an older release on a newer database is not supported. Restore the backup instead.
+
+### Where data lives
+
+Documents, signed PDFs and certificates are in the `pactora-files` volume (`/data/storage`), the database in `pactora-db`. `/data/storage` can be any mounted filesystem, such as NFS or an S3 bucket mounted with rclone; PACTORA itself talks to local disk or Vercel Blob.
 
 ## Email
 

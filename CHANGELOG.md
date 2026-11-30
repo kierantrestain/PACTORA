@@ -8,7 +8,7 @@ release says when it does.
 
 ## [Unreleased]
 
-## [1.1.0] - 2026-11-27 (PACTORA)
+## [1.1.0] - 2026-11-30 (PACTORA)
 
 ### Added
 
@@ -17,6 +17,8 @@ release says when it does.
 - Universal email engine: mailbox routing by explicit authorisation, delivery history, idempotency, encrypted retries and a retry job (`/api/internal/email`).
 - Settings, Email & Integrations: Gmail, Google Workspace, Microsoft 365, Outlook (OAuth, send-only), Zoho, Yahoo, iCloud, custom SMTP, optional Resend; editable email wording.
 - Docker image and `docker-compose.selfhost.yml`; `/api/health`.
+- On a public deployment with `OWNER_PROVISIONING_TOKEN` (or `SETUP_TOKEN`) set, the operator creates the owner at `/signup` by entering that token. Without a token the web still cannot claim the install.
+- Self-hosting: a `scheduler` service for email retries and the daily jobs; `scripts/selfhost-backup.sh` and `scripts/selfhost-restore.sh` with checksum verification; `scripts/selfhost-verify.sh` and a CI workflow that installs, restarts, backs up and restores into a fresh install on every change; reverse proxy, HTTPS, upgrade and rollback instructions.
 
 ### Changed
 
