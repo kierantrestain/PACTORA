@@ -45,22 +45,37 @@ export type ApiUpload = {
 export function pendingUploadKeyFor(
   userId: string,
   uploadId: string,
+  organizationId?: string,
 ): string | null {
-  const key = `${buildPendingUploadPrefix(userId)}${uploadId}.pdf`;
+  const key = `${buildPendingUploadPrefix(userId, organizationId)}${uploadId}.pdf`;
 
-  return isPendingUploadKey(key, userId) ? key : null;
+  return isPendingUploadKey(key, userId, organizationId) ? key : null;
 }
+
+type IssueApiUploadOptions = {
+  issueToken?: IssueToken;
+  now?: number;
+  organizationId?: string;
+  presign?: Presign;
+};
 
 export async function issueApiUpload(
   userId: string,
-  {
+  organizationIdOrOptions: string | IssueApiUploadOptions = {},
+  extraOptions: Omit<IssueApiUploadOptions, "organizationId"> = {},
+): Promise<ApiUpload> {
+  const options: IssueApiUploadOptions =
+    typeof organizationIdOrOptions === "string"
+      ? { ...extraOptions, organizationId: organizationIdOrOptions }
+      : organizationIdOrOptions;
+  const {
     issueToken = issueSignedToken,
     now = Date.now(),
+    organizationId,
     presign = presignUrl,
-  }: { issueToken?: IssueToken; now?: number; presign?: Presign } = {},
-): Promise<ApiUpload> {
+  } = options;
   const uploadId = randomUUID();
-  const pathname = pendingUploadKeyFor(userId, uploadId);
+  const pathname = pendingUploadKeyFor(userId, uploadId, organizationId);
 
   if (!pathname) {
     throw new Error("Could not build an upload path for this account.");

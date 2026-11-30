@@ -53,7 +53,11 @@ export async function POST(request: Request) {
     .toLowerCase()
     .includes("application/json");
   const draftRequest = isDirectUpload
-    ? await readDirectUploadRequest(request, session.user.id)
+    ? await readDirectUploadRequest(
+        request,
+        session.user.id,
+        session.organizationId,
+      )
     : await readFormRequest(request);
 
   if (draftRequest instanceof Response) {
@@ -69,6 +73,7 @@ export async function POST(request: Request) {
       },
       {
         database: getDb(),
+        organizationId: session.organizationId,
       },
     );
 
@@ -174,6 +179,7 @@ const directUploadRequestSchema = z.object({
 async function readDirectUploadRequest(
   request: Request,
   userId: string,
+  organizationId: string,
 ): Promise<DraftRequest | Response> {
   if (!supportsDirectUploads()) {
     return invalidRequest("Direct uploads are not available on this install.");
@@ -195,7 +201,7 @@ async function readDirectUploadRequest(
 
   // Checked here as well as on read, so that nothing outside the user's
   // own pending folder can ever be handed to cleanUp.
-  if (!isPendingUploadKey(uploadKey, userId)) {
+  if (!isPendingUploadKey(uploadKey, userId, organizationId)) {
     return invalidRequest("Invalid upload reference.");
   }
 
@@ -214,6 +220,7 @@ async function readDirectUploadRequest(
       return {
         body: await readPendingUpload({
           key: uploadKey,
+          organizationId,
           storageService,
           userId,
         }),

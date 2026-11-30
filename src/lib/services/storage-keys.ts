@@ -1,5 +1,6 @@
 import path from "node:path";
 
+const ORG_ROOT_SEGMENT = "orgs";
 const STORAGE_ROOT_SEGMENT = "users";
 const ENVELOPE_ROOT_SEGMENT = "envelopes";
 const TEMPLATE_ROOT_SEGMENT = "templates";
@@ -17,32 +18,70 @@ export type CertificateAudience = "internal" | "recipient";
 
 type EnvelopeStorageIdentity = {
   envelopeId: string;
+  organizationId?: string;
   userId: string;
 };
 
 /**
  * Where a user's browser may put a PDF before the app has looked at it.
- * Ends with a slash; the browser adds "<uuid>.pdf". Nothing under this
- * prefix is trusted: the app reads the file, validates it, and stores its
- * own copy under the envelope's key.
+ * Ends with a slash; the browser adds "<uuid>.pdf". Scoped by organizationId
+ * when provided so tenant uploads are strictly partitioned in object storage.
  */
-export function buildPendingUploadPrefix(userId: string): string {
+export function buildPendingUploadPrefix(
+  userId: string,
+  organizationId?: string,
+): string {
+  if (organizationId) {
+    return `${ORG_ROOT_SEGMENT}/${organizationId}/${PENDING_UPLOAD_ROOT_SEGMENT}/${userId}/`;
+  }
+
   return `${PENDING_UPLOAD_ROOT_SEGMENT}/${userId}/`;
 }
 
-/** True only for a pending upload key that belongs to this user. */
-export function isPendingUploadKey(key: string, userId: string): boolean {
+/** True only for a pending upload key that belongs to this user (and org when scoped). */
+export function isPendingUploadKey(
+  key: string,
+  userId: string,
+  organizationId?: string,
+): boolean {
+  if (userId.length === 0 || userId.includes("/")) {
+    return false;
+  }
+
+  if (organizationId !== undefined) {
+    if (organizationId.length === 0 || organizationId.includes("/")) {
+      return false;
+    }
+    const orgPrefix = buildPendingUploadPrefix(userId, organizationId);
+    if (
+      key.startsWith(orgPrefix) &&
+      PENDING_UPLOAD_NAME_PATTERN.test(key.slice(orgPrefix.length))
+    ) {
+      return true;
+    }
+    return false;
+  }
+
   const prefix = buildPendingUploadPrefix(userId);
 
   return (
-    userId.length > 0 &&
-    !userId.includes("/") &&
     key.startsWith(prefix) &&
     PENDING_UPLOAD_NAME_PATTERN.test(key.slice(prefix.length))
   );
 }
 
 export function buildEnvelopePrefix(input: EnvelopeStorageIdentity): string {
+  if (input.organizationId) {
+    return path.posix.join(
+      ORG_ROOT_SEGMENT,
+      input.organizationId,
+      STORAGE_ROOT_SEGMENT,
+      input.userId,
+      ENVELOPE_ROOT_SEGMENT,
+      input.envelopeId,
+    );
+  }
+
   return path.posix.join(
     STORAGE_ROOT_SEGMENT,
     input.userId,
@@ -108,9 +147,22 @@ export function buildSignerRevisionKey(
  * when it is deleted.
  */
 export function buildTemplatePdfKey(input: {
+  organizationId?: string;
   templateId: string;
   userId: string;
 }): string {
+  if (input.organizationId) {
+    return path.posix.join(
+      ORG_ROOT_SEGMENT,
+      input.organizationId,
+      STORAGE_ROOT_SEGMENT,
+      input.userId,
+      TEMPLATE_ROOT_SEGMENT,
+      input.templateId,
+      "original.pdf",
+    );
+  }
+
   return path.posix.join(
     STORAGE_ROOT_SEGMENT,
     input.userId,

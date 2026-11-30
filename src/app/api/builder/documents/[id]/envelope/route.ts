@@ -43,7 +43,7 @@ export async function POST(request: Request, context: RouteContext) {
       session.user.id,
       id,
       await readJson(request),
-      { database: getDb() },
+      { database: getDb(), organizationId: session.organizationId },
     );
 
     return NextResponse.json(result, { status: 201 });

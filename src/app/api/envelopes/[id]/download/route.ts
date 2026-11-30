@@ -48,6 +48,7 @@ export async function GET(
       session.user.id,
       id,
       getDb(),
+      session.organizationId,
     );
     const download = await getSenderEnvelopeDownload(
       access?.ownerUserId ?? session.user.id,
@@ -55,6 +56,7 @@ export async function GET(
       type,
       {
         database: getDb(),
+        organizationId: session.organizationId,
       },
     );
 
@@ -73,6 +75,7 @@ export async function GET(
           ownerEmail: access.ownerEmail,
           ownerUserId: access.ownerUserId,
         },
+        organizationId: session.organizationId,
         targetUserId: access.ownerUserId,
         userAgent: request.headers.get("user-agent"),
       });

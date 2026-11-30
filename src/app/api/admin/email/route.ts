@@ -8,13 +8,26 @@ import {
   recheckEmailDomain,
 } from "@/lib/email-status";
 import { sendTestEmail } from "@/lib/email-test";
-import { recordAdminActivity } from "@/lib/services/admin-activity";
-import { logRouteError } from "@/lib/security/logging";
+import { logRouteError, logSecurityEvent } from "@/lib/security/logging";
 import {
   applyRateLimit,
   buildRateLimitKey,
 } from "@/lib/security/route-controls";
-import { getClientIpAddress, getRequestPathname } from "@/lib/security/request";
+import {
+  getClientIpAddress,
+  getRequestPathname,
+  getRequestUserAgent,
+} from "@/lib/security/request";
+import { createEmailService } from "@/lib/services/email";
+import {
+  buildEmailAddresses,
+  isResendTestSender,
+} from "@/lib/services/email-addresses";
+import { recordSystemAuditEvent } from "@/lib/services/system-audit";
+import {
+  getOrganizationSettings,
+  markOrganizationEmailReady,
+} from "@/lib/settings";
 
 // Email setup for the Organization tab in Settings: whether email works,
 // and the steps an administrator can take from the app when it does not.
@@ -46,7 +59,19 @@ export async function GET(request: Request) {
   }
 
   try {
-    return NextResponse.json({ status: await getEmailStatus() });
+    const settings = await getOrganizationSettings(sessionResult.organizationId);
+    return NextResponse.json({
+      status: await getEmailStatus({
+        organizationId: sessionResult.organizationId,
+        recordReady: (ready) =>
+          markOrganizationEmailReady(
+            sessionResult.organizationId,
+            ready,
+            settings,
+          ),
+        settings,
+      }),
+    });
   } catch (error) {
     return failure(request, error, sessionResult.user.id);
   }
@@ -80,14 +105,68 @@ export async function POST(request: Request) {
   }
 
   try {
+    const orgSettings = await getOrganizationSettings(session.organizationId);
+    const statusOptions = {
+      organizationId: session.organizationId,
+      recordReady: (ready: boolean) =>
+        markOrganizationEmailReady(session.organizationId, ready, orgSettings),
+      settings: orgSettings,
+    };
+
     if (parsed.data.action === "send_test") {
+      const baseEmailService = createEmailService({
+        resolveAddresses: async () => buildEmailAddresses(orgSettings),
+      });
+      const scopedEmailService = {
+        send: (
+          message: Parameters<typeof baseEmailService.send>[0],
+          options?: Parameters<typeof baseEmailService.send>[1],
+        ) =>
+          baseEmailService.send(
+            {
+              ...message,
+              organizationId: session.organizationId,
+              senderUserId: session.user.id,
+            },
+            options,
+          ),
+        sendBatch: baseEmailService.sendBatch,
+      };
       const result = await sendTestEmail({
+        emailService: scopedEmailService,
         name: session.user.name,
         to: session.user.email,
       });
 
+      if (result.sent) {
+        const { senderAddress } = buildEmailAddresses(orgSettings);
+        if (!isResendTestSender(senderAddress)) {
+          await markOrganizationEmailReady(
+            session.organizationId,
+            true,
+            orgSettings,
+          );
+        }
+      }
+
+      const refreshedSettings = await getOrganizationSettings(
+        session.organizationId,
+      );
+
       return NextResponse.json(
-        { status: await getEmailStatus(), test: result },
+        {
+          status: await getEmailStatus({
+            organizationId: session.organizationId,
+            recordReady: (ready) =>
+              markOrganizationEmailReady(
+                session.organizationId,
+                ready,
+                refreshedSettings,
+              ),
+            settings: refreshedSettings,
+          }),
+          test: result,
+        },
         { status: result.sent ? 200 : 502 },
       );
     }
@@ -95,16 +174,36 @@ export async function POST(request: Request) {
     const status =
       parsed.data.action === "add_domain"
         ? await addEmailDomain({
+            ...statusOptions,
             // Only a domain Resend actually created is a change to record.
-            onDomainCreated: (domain) =>
-              recordAdminActivity({
-                event: "email_domain_changed",
-                metadata: { action: "added", domain },
-                request,
-                user: session.user,
-              }),
+            onDomainCreated: async (domain) => {
+              try {
+                await recordSystemAuditEvent({
+                  actorEmail: session.user.email,
+                  actorUserId: session.user.id,
+                  event: "email_domain_changed",
+                  ipAddress: getClientIpAddress(request.headers),
+                  metadata: { action: "added", domain },
+                  organizationId: session.organizationId,
+                  userAgent: getRequestUserAgent(request.headers),
+                });
+              } catch (auditError) {
+                logSecurityEvent("error", {
+                  category: "admin_audit_failure",
+                  message:
+                    'Could not record "email_domain_changed" in the audit trail.',
+                  metadata: {
+                    error:
+                      auditError instanceof Error
+                        ? auditError.message
+                        : "unknown",
+                  },
+                  userId: session.user.id,
+                });
+              }
+            },
           })
-        : await recheckEmailDomain();
+        : await recheckEmailDomain(statusOptions);
 
     return NextResponse.json({ status });
   } catch (error) {

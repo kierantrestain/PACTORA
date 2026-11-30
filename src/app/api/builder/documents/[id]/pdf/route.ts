@@ -39,6 +39,7 @@ export async function GET(request: Request, context: RouteContext) {
       session.user.id,
       id,
       getDb(),
+      session.organizationId,
     );
 
     return new Response(Buffer.from(pdf), {

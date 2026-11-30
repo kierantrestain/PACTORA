@@ -9,7 +9,14 @@ import type { Pool } from "pg";
 import { cache } from "react";
 
 import { type Branding } from "../branding.ts";
-import { getDb } from "../db/connection.ts";
+import { getDb, queryOne } from "../db/connection.ts";
+import {
+  addOrganizationMember,
+  createOrganizationForUser,
+  deriveDefaultOrganizationName,
+  getDefaultInstallOrganizationId,
+  getPrimaryOrganizationIdForUser,
+} from "../organizations.ts";
 import {
   createEmailService,
   type EmailService,
@@ -27,7 +34,8 @@ import {
 } from "../services/service-config.ts";
 import {
   evaluateSignupRequest,
-  getBranding,
+  getOrganizationSettings,
+  getPublicAuthBranding,
   getSettings,
   isMissingSchemaError,
 } from "../settings.ts";
@@ -35,6 +43,7 @@ import { enforceSessionLimits } from "../session-controls.ts";
 import { clearFailedSignIns } from "../sign-in-security.ts";
 import {
   getEnv,
+  isMultiTenantHosted,
   resolveDeploymentOrigins,
   type EnvSource,
 } from "../utils/env.ts";
@@ -45,7 +54,10 @@ import {
   readGoogleLoginConfig,
   readMicrosoftLoginConfig,
 } from "./oauth-providers.ts";
-import { isRunningSetup } from "./setup-context.ts";
+import {
+  getSignupOrganizationName,
+  isRunningSetup,
+} from "./setup-context.ts";
 import { signInEvents } from "./sign-in-events.ts";
 import {
   isSsoEmailVerified,
@@ -232,7 +244,7 @@ function sendAuthEmailInBackground(input: {
 }) {
   const deliver = async () => {
     try {
-      const branding = await getBranding(input.env);
+      const branding = await getPublicAuthBranding(input.env);
 
       await input.getEmailService().send({
         ...input.buildContent(branding),
@@ -489,7 +501,7 @@ export function createAppAuth({
           return;
         }
 
-        const decision = await evaluateSignupRequest(email, env);
+        const decision = await evaluateSignupRequest(email, env, database);
 
         if (!decision.allowed) {
           throw new APIError("FORBIDDEN", {
@@ -498,6 +510,97 @@ export function createAppAuth({
           });
         }
       }),
+    },
+    databaseHooks: {
+      session: {
+        create: {
+          after: async (session) => {
+            try {
+              const primaryOrgId = await getPrimaryOrganizationIdForUser(
+                session.userId,
+                database,
+              );
+
+              if (primaryOrgId) {
+                await database.query(
+                  `update public.session
+                      set active_organization_id = $1
+                    where id = $2 and active_organization_id is null`,
+                  [primaryOrgId, session.id],
+                );
+              }
+            } catch (error) {
+              if (!isMissingSchemaError(error)) {
+                console.error(
+                  "[auth] Could not initialize session active_organization_id:",
+                  error,
+                );
+              }
+            }
+          },
+        },
+      },
+      user: {
+        create: {
+          after: async (user) => {
+            if (isRunningSetup()) {
+              return;
+            }
+
+            try {
+              if (isMultiTenantHosted(env)) {
+                // Public hosted registration creates a brand-new independent
+                // organisation owned solely by this user, never joining an
+                // existing organisation by email domain and never granting
+                // platform-admin privileges.
+                const requestedName = getSignupOrganizationName();
+                const orgName =
+                  requestedName && requestedName.trim().length > 0
+                    ? requestedName
+                    : deriveDefaultOrganizationName(user.name, user.email);
+
+                await createOrganizationForUser(
+                  {
+                    env,
+                    licenseModel: "hosted",
+                    name: orgName,
+                    ownerUserId: user.id,
+                    planTier: "standard",
+                    signupMode: "closed",
+                  },
+                  undefined,
+                  database,
+                );
+              } else {
+                const defaultOrgId =
+                  await getDefaultInstallOrganizationId(database);
+
+                if (defaultOrgId) {
+                  await addOrganizationMember(
+                    {
+                      organizationId: defaultOrgId,
+                      role: "member",
+                      userId: user.id,
+                    },
+                    database,
+                  );
+                }
+              }
+            } catch (error) {
+              if (isMissingSchemaError(error)) {
+                return;
+              }
+
+              // Roll back the newly created user so registration stays
+              // transactional if organisation creation fails.
+              await database
+                .query(`delete from public."user" where id = $1`, [user.id])
+                .catch(() => undefined);
+              throw error;
+            }
+          },
+        },
+      },
     },
     // Better Auth limits its own routes (three sign-in or sign-up attempts
     // in ten seconds, for one). Its counts go in the same Postgres table as
@@ -600,6 +703,7 @@ export function createAppAuth({
         const decision = await evaluateSignupRequest(
           typeof user.email === "string" ? user.email : "",
           env,
+          database,
         );
 
         if (!decision.allowed) {
@@ -637,10 +741,22 @@ export async function getAuthSessionFromHeaders(requestHeaders: Headers) {
   // by an administrator) or that is past the install's limits does not
   // count. See session-controls.ts.
   try {
-    const allowed = await enforceSessionLimits(
-      session.session.token,
-      await getSettings(),
-    );
+    const sessionRow = await queryOne<{ active_organization_id: string | null }>(
+      getDb(),
+      `select active_organization_id from public.session where token = $1`,
+      [session.session.token],
+    ).catch((err: unknown) => {
+      if (isMissingSchemaError(err)) {
+        return null;
+      }
+      throw err;
+    });
+
+    const settings = sessionRow?.active_organization_id
+      ? await getOrganizationSettings(sessionRow.active_organization_id)
+      : await getSettings();
+
+    const allowed = await enforceSessionLimits(session.session.token, settings);
 
     return allowed ? session : null;
   } catch (error) {

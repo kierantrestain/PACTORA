@@ -1,9 +1,13 @@
 import { getDb, queryOne, type DbPool } from "./db/connection.ts";
+import {
+  getDefaultInstallOrganizationId,
+  getPrimaryOrganizationIdForUser,
+} from "./organizations.ts";
 import { isMissingSchemaError } from "./settings.ts";
 
 // The optional Getting Started checklist. Every step is worked out from
-// what the workspace already has, so nothing here can drift from reality;
-// only whether the person dismissed the list is stored.
+// what the organisation already has, so nothing here can drift from reality;
+// only whether the person dismissed the list in this organisation is stored.
 
 export type OnboardingSteps = {
   brandingAdded: boolean;
@@ -21,6 +25,7 @@ export type OnboardingState = {
 
 async function hasConnectedEmailAccount(
   userId: string,
+  organizationId: string,
   database: DbPool,
 ): Promise<boolean> {
   try {
@@ -28,10 +33,11 @@ async function hasConnectedEmailAccount(
       database,
       `select exists (
          select 1 from public.email_accounts
-         where status = 'connected'
+         where organization_id = $2
+           and status = 'connected'
            and (scope = 'organization' or owner_user_id = $1)
        ) as connected`,
-      [userId],
+      [userId, organizationId],
     );
 
     return row?.connected === true;
@@ -46,8 +52,30 @@ async function hasConnectedEmailAccount(
 
 export async function getOnboardingState(
   userId: string,
-  { database = getDb() }: { database?: DbPool } = {},
+  {
+    database = getDb(),
+    organizationId,
+  }: { database?: DbPool; organizationId?: string } = {},
 ): Promise<OnboardingState> {
+  const orgId =
+    organizationId ??
+    (await getPrimaryOrganizationIdForUser(userId, database)) ??
+    (await getDefaultInstallOrganizationId(database));
+
+  if (!orgId) {
+    return {
+      dismissed: false,
+      isAdmin: false,
+      steps: {
+        brandingAdded: false,
+        emailConnected: false,
+        firstDocumentCreated: false,
+        teamInvited: false,
+        workspaceNamed: false,
+      },
+    };
+  }
+
   const row = await queryOne<{
     branding: boolean;
     dismissed: boolean;
@@ -59,21 +87,22 @@ export async function getOnboardingState(
     database,
     `
       select
-        coalesce((select organization_name is not null and btrim(organization_name) <> ''
-          from public.app_settings where id), false) as named,
+        coalesce((select name is not null and btrim(name) <> '' and lower(btrim(name)) <> 'pactora'
+          from public.organizations where id = $2), false) as named,
         coalesce((select logo_hash is not null or brand_color is not null
-          from public.app_settings where id), false) as branding,
-        (exists (select 1 from public.envelopes where user_id = $1)
-          or exists (select 1 from public.builder_documents where user_id = $1))
+          from public.organizations where id = $2), false) as branding,
+        (exists (select 1 from public.envelopes where user_id = $1 and organization_id = $2)
+          or exists (select 1 from public.builder_documents where user_id = $1 and organization_id = $2))
           as document,
-        ((select count(*) from public."user") > 1
-          or exists (select 1 from public.workspace_invitations)) as invited,
-        coalesce((select role = 'admin' from public."user" where id = $1), false)
+        ((select count(*) from public.organization_memberships where organization_id = $2) > 1
+          or exists (select 1 from public.workspace_invitations where organization_id = $2)) as invited,
+        coalesce((select role in ('owner', 'admin') from public.organization_memberships
+          where organization_id = $2 and user_id = $1), false)
           as is_admin,
         coalesce((select dismissed_at is not null from public.user_onboarding
-          where user_id = $1), false) as dismissed
+          where organization_id = $2 and user_id = $1), false) as dismissed
     `,
-    [userId],
+    [userId, orgId],
   );
 
   return {
@@ -81,7 +110,7 @@ export async function getOnboardingState(
     isAdmin: row?.is_admin ?? false,
     steps: {
       brandingAdded: row?.branding ?? false,
-      emailConnected: await hasConnectedEmailAccount(userId, database),
+      emailConnected: await hasConnectedEmailAccount(userId, orgId, database),
       firstDocumentCreated: row?.document ?? false,
       teamInvited: row?.invited ?? false,
       workspaceNamed: row?.named ?? false,
@@ -92,15 +121,27 @@ export async function getOnboardingState(
 export async function setOnboardingDismissed(
   userId: string,
   dismissed: boolean,
-  { database = getDb() }: { database?: DbPool } = {},
+  {
+    database = getDb(),
+    organizationId,
+  }: { database?: DbPool; organizationId?: string } = {},
 ): Promise<void> {
+  const orgId =
+    organizationId ??
+    (await getPrimaryOrganizationIdForUser(userId, database)) ??
+    (await getDefaultInstallOrganizationId(database));
+
+  if (!orgId) {
+    return;
+  }
+
   const now = Math.floor(Date.now() / 1000);
 
   await database.query(
-    `insert into public.user_onboarding (user_id, dismissed_at, updated_at)
-     values ($1, $2, $3)
-     on conflict (user_id) do update
+    `insert into public.user_onboarding (organization_id, user_id, dismissed_at, updated_at)
+     values ($1, $2, $3, $4)
+     on conflict (organization_id, user_id) do update
        set dismissed_at = excluded.dismissed_at, updated_at = excluded.updated_at`,
-    [userId, dismissed ? now : null, now],
+    [orgId, userId, dismissed ? now : null, now],
   );
 }

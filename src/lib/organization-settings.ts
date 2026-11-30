@@ -11,8 +11,12 @@ import {
 } from "./electronic-records-disclosure.ts";
 import { emailSchema } from "./schemas/common.ts";
 import {
+  saveOrganizationSettings,
   saveSettings,
   type AppSettings,
+  type OrganizationAppSettings,
+  type OrganizationSettingsUpdate,
+  type ResolvedOrganizationSettings,
   type ResolvedSettings,
 } from "./settings.ts";
 import { parseEmailDomainList, SIGNUP_MODES } from "./signup-policy.ts";
@@ -31,10 +35,16 @@ export type OrganizationSettingsField =
   | "supportAddress"
   | "termsUrl";
 
-export class OrganizationSettingsError extends Error {
-  readonly fieldErrors: Partial<Record<OrganizationSettingsField, string>>;
+export type OrganizationSettingsErrorField =
+  | OrganizationSettingsField
+  | "invitationAllowedDomains";
 
-  constructor(fieldErrors: Partial<Record<OrganizationSettingsField, string>>) {
+export class OrganizationSettingsError extends Error {
+  readonly fieldErrors: Partial<Record<OrganizationSettingsErrorField, string>>;
+
+  constructor(
+    fieldErrors: Partial<Record<OrganizationSettingsErrorField, string>>,
+  ) {
     super("Check the highlighted fields.");
     this.name = "OrganizationSettingsError";
     this.fieldErrors = fieldErrors;
@@ -51,6 +61,8 @@ export type OrganizationSettingsView = {
   /** The built-in disclosure as a template, to start a custom one from. */
   defaultConsentDisclosure: string;
   hosted: boolean;
+  /** Optional organisation-scoped email domain restriction for invitations. */
+  invitationAllowedDomains?: string;
   /** Part 11 mode is on: the retention period cannot be set. */
   part11Mode: boolean;
   /** Where the logo is served, or null when there is none. */
@@ -74,18 +86,27 @@ export type OrganizationSettingsView = {
 };
 
 export function toOrganizationSettingsView(
-  settings: ResolvedSettings,
+  settings: ResolvedSettings | ResolvedOrganizationSettings,
 ): OrganizationSettingsView {
+  const organizationId =
+    "organizationId" in settings ? settings.organizationId : undefined;
+
   return {
     allowedEmailDomains: settings.allowedEmailDomains.join(", "),
     brandColor: settings.brandColor ?? "",
     consentDisclosure: settings.consentDisclosure ?? "",
     defaultConsentDisclosure: standardDisclosureTemplate(),
     hosted: settings.hosted,
+    ...("invitationAllowedDomains" in settings
+      ? {
+          invitationAllowedDomains:
+            settings.invitationAllowedDomains.join(", "),
+        }
+      : {}),
     logoUrl:
       settings.logoVersion === null
         ? null
-        : buildBrandLogoPath(settings.logoVersion),
+        : buildBrandLogoPath(settings.logoVersion, organizationId),
     organizationName: settings.organizationName ?? "",
     part11Mode: settings.part11Mode,
     privacyUrl: settings.privacyUrl ?? "",
@@ -155,6 +176,7 @@ const organizationSettingsSchema = z.object({
   // The administrator agreed to the notice about changing the disclosure.
   // Needed only when the saved words change to words of their own.
   consentDisclosureAcknowledged: z.boolean().optional(),
+  invitationAllowedDomains: z.string().max(4000).optional(),
   organizationName: z.string().trim().min(1).max(120),
   privacyUrl: optionalWebUrl.default(null),
   retentionDays: z
@@ -170,10 +192,12 @@ const organizationSettingsSchema = z.object({
   termsUrl: optionalWebUrl.default(null),
 });
 
-const FIELD_MESSAGES: Record<OrganizationSettingsField, string> = {
+const FIELD_MESSAGES: Record<OrganizationSettingsErrorField, string> = {
   allowedEmailDomains: "Enter one or more domains, such as yourcompany.com",
   brandColor: "Enter a color as six letters and digits, such as #1a73e8",
   consentDisclosure: "Enter the words signers should read, or leave this empty",
+  invitationAllowedDomains:
+    "Enter one or more domains, such as yourcompany.com, or leave this empty",
   organizationName: "Enter the name of your organization",
   privacyUrl: "Enter a full web address starting with https://",
   retentionDays: "Enter a number of days, 30 or more, or leave this empty",
@@ -248,21 +272,23 @@ export function changesToOwnDisclosure(
  */
 export async function updateOrganizationSettings(
   rawInput: unknown,
-  current: ResolvedSettings,
+  current: ResolvedSettings | ResolvedOrganizationSettings,
   database: DbExecutor = getDb(),
-): Promise<AppSettings> {
+  organizationId?: string,
+): Promise<AppSettings | OrganizationAppSettings> {
   const parsed = organizationSettingsSchema.safeParse(
     withoutLockedFields(rawInput, current),
   );
-  const fieldErrors: Partial<Record<OrganizationSettingsField, string>> = {};
+  const fieldErrors: Partial<Record<OrganizationSettingsErrorField, string>> =
+    {};
 
   if (!parsed.success) {
     for (const issue of parsed.error.issues) {
       const field = issue.path[0];
 
       if (typeof field === "string" && field in FIELD_MESSAGES) {
-        fieldErrors[field as OrganizationSettingsField] ??=
-          FIELD_MESSAGES[field as OrganizationSettingsField];
+        fieldErrors[field as OrganizationSettingsErrorField] ??=
+          FIELD_MESSAGES[field as OrganizationSettingsErrorField];
       }
     }
 
@@ -282,6 +308,20 @@ export async function updateOrganizationSettings(
     fieldErrors.allowedEmailDomains = `Not a domain: ${invalid.slice(0, 3).join(", ")}`;
   } else if (domainRule && domains.length === 0) {
     fieldErrors.allowedEmailDomains = FIELD_MESSAGES.allowedEmailDomains;
+  }
+
+  let invitationDomains: string[] | undefined;
+
+  if (input.invitationAllowedDomains !== undefined) {
+    const parsedInvitation = parseEmailDomainList(
+      input.invitationAllowedDomains,
+    );
+
+    if (parsedInvitation.invalid.length > 0) {
+      fieldErrors.invitationAllowedDomains = `Not a domain: ${parsedInvitation.invalid.slice(0, 3).join(", ")}`;
+    } else {
+      invitationDomains = parsedInvitation.domains;
+    }
   }
 
   // Setup does not finish without a support address, and it cannot be
@@ -312,35 +352,45 @@ export async function updateOrganizationSettings(
     throw new OrganizationSettingsError(fieldErrors);
   }
 
-  return saveSettings(
-    {
-      ...(domainRule ? { allowedEmailDomains: domains } : {}),
-      organizationName: input.organizationName,
-      retentionDays: input.retentionDays,
-      signupMode: input.signupMode,
-      ...(current.hosted
-        ? {}
-        : {
-            brandColor: input.brandColor,
-            ...(input.consentDisclosure === undefined
-              ? {}
-              : {
-                  consentDisclosure: toStoredCustomDisclosure(
-                    input.consentDisclosure,
-                  ),
-                }),
-            privacyUrl: input.privacyUrl,
-            termsUrl: input.termsUrl,
-          }),
-      ...(current.senderAddressFromEnv
-        ? {}
-        : { senderAddress: input.senderAddress?.toLowerCase() ?? null }),
-      ...(current.supportAddressFromEnv || input.supportAddress === null
-        ? {}
-        : { supportAddress: input.supportAddress.toLowerCase() }),
-    },
-    database,
-  );
+  const update: OrganizationSettingsUpdate = {
+    ...(domainRule ? { allowedEmailDomains: domains } : {}),
+    ...(invitationDomains !== undefined
+      ? { invitationAllowedDomains: invitationDomains }
+      : {}),
+    organizationName: input.organizationName,
+    retentionDays: input.retentionDays,
+    signupMode: input.signupMode,
+    ...(current.hosted
+      ? {}
+      : {
+          brandColor: input.brandColor,
+          ...(input.consentDisclosure === undefined
+            ? {}
+            : {
+                consentDisclosure: toStoredCustomDisclosure(
+                  input.consentDisclosure,
+                ),
+              }),
+          privacyUrl: input.privacyUrl,
+          termsUrl: input.termsUrl,
+        }),
+    ...(current.senderAddressFromEnv
+      ? {}
+      : { senderAddress: input.senderAddress?.toLowerCase() ?? null }),
+    ...(current.supportAddressFromEnv || input.supportAddress === null
+      ? {}
+      : { supportAddress: input.supportAddress.toLowerCase() }),
+  };
+
+  const targetOrganizationId =
+    organizationId ??
+    ("organizationId" in current ? current.organizationId : undefined);
+
+  if (targetOrganizationId) {
+    return saveOrganizationSettings(targetOrganizationId, update, database);
+  }
+
+  return saveSettings(update, database);
 }
 
 const AUDITED_SETTINGS = [
@@ -358,8 +408,8 @@ const AUDITED_SETTINGS = [
 
 /** What changed between two versions of the settings, for the audit trail. */
 export function diffSettings(
-  before: AppSettings | null,
-  after: AppSettings,
+  before: AppSettings | OrganizationAppSettings | null,
+  after: AppSettings | OrganizationAppSettings,
 ): Record<string, { from: unknown; to: unknown }> {
   const changes: Record<string, { from: unknown; to: unknown }> = {};
 
@@ -369,6 +419,24 @@ export function diffSettings(
 
     if (JSON.stringify(from) !== JSON.stringify(to)) {
       changes[key] = { from, to };
+    }
+  }
+
+  if (
+    (before && "invitationAllowedDomains" in before) ||
+    "invitationAllowedDomains" in after
+  ) {
+    const from =
+      before && "invitationAllowedDomains" in before
+        ? before.invitationAllowedDomains
+        : null;
+    const to =
+      "invitationAllowedDomains" in after
+        ? after.invitationAllowedDomains
+        : null;
+
+    if (JSON.stringify(from) !== JSON.stringify(to)) {
+      changes.invitationAllowedDomains = { from, to };
     }
   }
 

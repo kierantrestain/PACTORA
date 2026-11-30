@@ -65,6 +65,7 @@ export async function enqueueWebhookDeliveries(
     envelopeId: string;
     event: AuditEventType;
     metadata: Record<string, unknown> | null;
+    organizationId?: string;
   },
   database: DbExecutor,
 ): Promise<number> {
@@ -90,19 +91,23 @@ export async function enqueueWebhookDeliveries(
   const result = await database.query(
     `
       INSERT INTO webhook_deliveries (
-        id, endpoint_id, event_type, envelope_id, audit_event_id, signer_id,
-        status, attempts, next_attempt_at, created_at, updated_at
+        id, organization_id, endpoint_id, event_type, envelope_id,
+        audit_event_id, signer_id, status, attempts, next_attempt_at,
+        created_at, updated_at
       )
       SELECT
         'msg_' || replace(gen_random_uuid()::text, '-', ''),
-        id, $1, $2, $3, $4, 'pending', 0, $5, $6, $6
-      FROM webhook_endpoints
-      WHERE enabled AND $1 = ANY(events)
+        w.organization_id, w.id, $1, $2, $3, $4, 'pending', 0, $5, $6, $6
+      FROM webhook_endpoints w
+      JOIN envelopes e
+        ON e.id = $2
+       AND w.organization_id = COALESCE($7::text, e.organization_id)
+      WHERE w.enabled AND $1 = ANY(w.events)
       -- An endpoint being removed at this moment is waited for and then
       -- skipped, instead of failing this envelope's change on the foreign
       -- key once the removal commits. The lock also keeps a matching
       -- endpoint until this transaction ends.
-      FOR KEY SHARE
+      FOR KEY SHARE OF w
     `,
     [
       type,
@@ -111,6 +116,7 @@ export async function enqueueWebhookDeliveries(
       signerId,
       dueAt,
       Math.min(input.createdAt, now),
+      input.organizationId ?? null,
     ],
   );
   const queued = result.rowCount ?? 0;

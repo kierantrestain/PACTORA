@@ -516,7 +516,11 @@ test("a completed envelope is copied into a new draft with people, fields and a 
   assert.equal(copiedDocument.body.length, sourcePdf.length);
   assert.equal(
     draft.source_pdf_key,
-    buildEnvelopeOriginalPdfKey({ envelopeId: copied.id, userId }),
+    buildEnvelopeOriginalPdfKey({
+      envelopeId: copied.id,
+      organizationId: "org_default",
+      userId,
+    }),
   );
 
   const copiedThumbnailKey = buildEnvelopeThumbnailKey({

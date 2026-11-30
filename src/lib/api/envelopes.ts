@@ -153,6 +153,7 @@ export type ApiActor = {
   email: string;
   ipAddress: string | null;
   name: string;
+  organizationId?: string;
   userAgent: string | null;
   userId: string;
 };
@@ -190,7 +191,7 @@ export async function sendEnvelopeForApi(
       signatureLevel: options.signatureLevel,
       userAgent: actor.userAgent,
     },
-    { database },
+    { database, organizationId: actor.organizationId },
   );
 }
 
@@ -213,7 +214,7 @@ export async function createEnvelopeForApi(
   const draft = await createDraftEnvelope(
     actor.userId,
     { sourcePdf, title: input.title },
-    { database },
+    { database, organizationId: actor.organizationId },
   );
   const envelopeId = draft.envelope.id;
 
@@ -243,6 +244,7 @@ export async function createEnvelopeForApi(
         })),
       },
       database,
+      actor.organizationId,
     );
     const idByEmail = new Map(
       signers.signers.map((signer) => [signer.email.toLowerCase(), signer.id]),
@@ -282,30 +284,40 @@ export async function createEnvelopeForApi(
         })),
       },
       database,
+      actor.organizationId,
     );
-    await database.query(
-      `UPDATE envelopes SET api_key_id = $1, api_metadata = $2 WHERE id = $3`,
-      [actor.apiKeyId, input.metadata ?? null, envelopeId],
+    await markEnvelopeAsApiMade(
+      envelopeId,
+      actor.apiKeyId,
+      input.metadata ?? null,
+      database,
+      actor.organizationId,
     );
 
     if (input.send) {
       await sendEnvelopeForApi(actor, envelopeId, input.send, database);
     }
   } catch (error) {
-    await deleteDraftEnvelope(actor.userId, envelopeId, { database }).catch(
-      (cleanupError: unknown) => {
-        console.error(
-          `Deleting the API draft ${envelopeId} after a failed create failed:`,
-          cleanupError,
-        );
-      },
-    );
+    await deleteDraftEnvelope(actor.userId, envelopeId, {
+      database,
+      organizationId: actor.organizationId,
+    }).catch((cleanupError: unknown) => {
+      console.error(
+        `Deleting the API draft ${envelopeId} after a failed create failed:`,
+        cleanupError,
+      );
+    });
     throw error;
   }
 
   await options.onCreated?.(envelopeId);
 
-  const envelope = await getApiEnvelope(actor.userId, envelopeId, database);
+  const envelope = await getApiEnvelope(
+    actor.userId,
+    envelopeId,
+    database,
+    actor.organizationId,
+  );
 
   if (!envelope) {
     throw new Error(
@@ -322,7 +334,16 @@ export async function markEnvelopeAsApiMade(
   apiKeyId: string,
   metadata: Record<string, unknown> | null,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ) {
+  if (organizationId !== undefined) {
+    await database.query(
+      `UPDATE envelopes SET api_key_id = $1, api_metadata = $2 WHERE id = $3 AND organization_id = $4`,
+      [apiKeyId, metadata, envelopeId, organizationId],
+    );
+    return;
+  }
+
   await database.query(
     `UPDATE envelopes SET api_key_id = $1, api_metadata = $2 WHERE id = $3`,
     [apiKeyId, metadata, envelopeId],

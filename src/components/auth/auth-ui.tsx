@@ -125,10 +125,12 @@ type TextFieldProps = {
   disabled?: boolean;
   error?: string;
   hint?: ReactNode;
+  id?: string;
   inputMode?: "email" | "numeric" | "text";
   label: string;
   name: string;
   onChange?: ChangeEventHandler<HTMLInputElement>;
+  placeholder?: string;
   readOnly?: boolean;
   type?: "email" | "password" | "text";
   value: string;
@@ -140,15 +142,18 @@ export function TextField({
   disabled,
   error,
   hint,
+  id: explicitId,
   inputMode,
   label,
   name,
   onChange,
+  placeholder,
   readOnly,
   type = "text",
   value,
 }: TextFieldProps) {
-  const id = useId();
+  const generatedId = useId();
+  const id = explicitId ?? generatedId;
   const messageId = `${id}-message`;
 
   return (
@@ -168,6 +173,7 @@ export function TextField({
         inputMode={inputMode}
         name={name}
         onChange={onChange}
+        placeholder={placeholder}
         readOnly={readOnly}
         spellCheck={false}
         type={type}

@@ -1,7 +1,7 @@
 import { notFound } from "next/navigation";
 
 import { UseTemplateShell } from "@/components/templates/use-template-shell";
-import { getAuthSession } from "@/lib/auth/server";
+import { getTenantSession } from "@/lib/auth/tenant";
 import { getDb } from "@/lib/db/connection";
 import { getUseTemplateDataForUser, TemplateError } from "@/lib/templates";
 
@@ -20,10 +20,15 @@ export default async function UseTemplatePage({
   let failed = false;
 
   try {
-    const session = await getAuthSession();
+    const tenant = await getTenantSession();
 
-    template = session
-      ? await getUseTemplateDataForUser(session.user.id, id, getDb())
+    template = tenant
+      ? await getUseTemplateDataForUser(
+          tenant.user.id,
+          id,
+          getDb(),
+          tenant.organizationId,
+        )
       : null;
   } catch (error) {
     failed = true;

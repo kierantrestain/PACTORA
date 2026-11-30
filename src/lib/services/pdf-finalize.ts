@@ -2680,6 +2680,7 @@ export async function finalizeEnvelope(
     copyRecipients?: readonly CertificateCopyRecipient[];
     envelope: EnvelopeRecord;
     fields: FieldRecord[];
+    organizationId?: string;
     pages: readonly StoredPageSize[];
     signers: SignerRecord[];
     sourcePdf: StorageObjectRef;
@@ -2700,6 +2701,7 @@ export async function finalizeEnvelope(
   const generatedAt = Math.floor(Date.now() / 1000);
   const storageIdentity = {
     envelopeId: input.envelope.id,
+    organizationId: input.organizationId,
     userId: input.envelope.userId,
   };
   const signedPdfBytes = signedRevision

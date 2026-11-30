@@ -9,6 +9,11 @@ import {
   queryOne,
   withTransaction,
 } from "./db/connection.ts";
+import {
+  getDefaultInstallOrganizationId,
+  getPrimaryOrganizationIdForUser,
+  isOrgAdminRole,
+} from "./organizations.ts";
 import { emailSchema } from "./schemas/common.ts";
 import { recordSystemAuditEvent } from "./services/system-audit.ts";
 
@@ -34,6 +39,7 @@ export type Team = {
 export type TeamActor = {
   email: string;
   ipAddress?: string | null;
+  organizationId?: string;
   userAgent?: string | null;
   userId: string;
 };
@@ -88,28 +94,64 @@ function isUniqueViolation(error: unknown): boolean {
   );
 }
 
+async function resolveTeamOrgId(
+  userId: string | null,
+  organizationId: string | undefined,
+  database: DbExecutor,
+): Promise<string> {
+  const resolved =
+    organizationId ??
+    (userId ? await getPrimaryOrganizationIdForUser(userId, database) : null) ??
+    (await getDefaultInstallOrganizationId(database));
+
+  if (!resolved) {
+    throw new TeamError("No organisation found.", 400);
+  }
+
+  return resolved;
+}
+
 /**
- * Refuses anyone but an administrator, read with a share of their account
- * row so a change of role waits for this transaction, or this one for it.
+ * Refuses anyone but an organisation administrator, read with a share of
+ * their membership row so a change of role waits for this transaction, or
+ * this one for it.
  */
-async function assertAdministrator(actor: TeamActor, tx: DbExecutor) {
-  const account = await queryOne<{ role: string }>(
+async function assertAdministrator(
+  actor: TeamActor,
+  organizationId: string,
+  tx: DbExecutor,
+) {
+  const membership = await queryOne<{ role: string }>(
     tx,
-    `SELECT role FROM public."user" WHERE id = $1 FOR SHARE`,
-    [actor.userId],
+    `
+      SELECT role
+      FROM public.organization_memberships
+      WHERE organization_id = $1 AND user_id = $2
+      FOR SHARE
+    `,
+    [organizationId, actor.userId],
   );
 
-  if (account?.role !== "admin") {
+  if (!isOrgAdminRole(membership?.role)) {
     throw new TeamError("Only an administrator can change teams.", 403);
   }
 }
 
 /** The team, held until the transaction ends. */
-async function lockTeam(teamId: string, tx: DbExecutor) {
+async function lockTeam(
+  teamId: string,
+  organizationId: string,
+  tx: DbExecutor,
+) {
   const team = await queryOne<{ id: string; name: string }>(
     tx,
-    `SELECT id, name FROM teams WHERE id = $1 FOR UPDATE`,
-    [teamId],
+    `
+      SELECT id, name
+      FROM teams
+      WHERE id = $1 AND organization_id = $2
+      FOR UPDATE
+    `,
+    [teamId, organizationId],
   );
 
   if (!team) {
@@ -119,22 +161,37 @@ async function lockTeam(teamId: string, tx: DbExecutor) {
   return team;
 }
 
-function auditContext(actor: TeamActor) {
+function auditContext(actor: TeamActor, organizationId: string) {
   return {
     actorEmail: actor.email,
     actorUserId: actor.userId,
     ipAddress: actor.ipAddress ?? null,
+    organizationId,
     userAgent: actor.userAgent ?? null,
   };
 }
 
-/** Every team and who is on it, by name. */
+/** Every team in the organisation and who is on it, by name. */
 export async function listTeams(
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<Team[]> {
+  const orgId =
+    organizationId ?? (await getDefaultInstallOrganizationId(database));
+
+  if (!orgId) {
+    return [];
+  }
+
   const teams = await queryMany<{ id: string; name: string }>(
     database,
-    `SELECT id, name FROM teams ORDER BY lower(name), id`,
+    `
+      SELECT id, name
+      FROM teams
+      WHERE organization_id = $1
+      ORDER BY lower(name), id
+    `,
+    [orgId],
   );
   const members = await queryMany<TeamMember & { teamId: string }>(
     database,
@@ -142,8 +199,10 @@ export async function listTeams(
       SELECT m.team_id AS "teamId", u.id, u.name, u.email
       FROM team_members m
       JOIN public."user" u ON u.id = m.user_id
+      WHERE m.organization_id = $1
       ORDER BY lower(u.name), lower(u.email), u.id
     `,
+    [orgId],
   );
 
   return teams.map((team) => ({
@@ -154,21 +213,32 @@ export async function listTeams(
   }));
 }
 
-/** The teams one person is on, by name. */
+/** The teams one person is on in the organisation, by name. */
 export async function listTeamsForUser(
   userId: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<{ id: string; name: string }[]> {
+  const orgId =
+    organizationId ??
+    (await getPrimaryOrganizationIdForUser(userId, database)) ??
+    (await getDefaultInstallOrganizationId(database));
+
+  if (!orgId) {
+    return [];
+  }
+
   return queryMany<{ id: string; name: string }>(
     database,
     `
       SELECT t.id, t.name
       FROM team_members m
-      JOIN teams t ON t.id = m.team_id
-      WHERE m.user_id = $1
+      JOIN teams t
+        ON t.id = m.team_id AND t.organization_id = m.organization_id
+      WHERE m.user_id = $1 AND m.organization_id = $2
       ORDER BY lower(t.name), t.id
     `,
-    [userId],
+    [userId, orgId],
   );
 }
 
@@ -176,24 +246,30 @@ export async function createTeam(
   actor: TeamActor,
   input: unknown,
   database: DbPool = getDb(),
+  organizationId?: string,
 ): Promise<{ id: string }> {
   const parsed = parseInput(createTeamSchema, input);
+  const orgId = await resolveTeamOrgId(
+    actor.userId,
+    organizationId ?? actor.organizationId,
+    database,
+  );
   const now = Math.floor(Date.now() / 1000);
   const id = randomUUID();
 
   try {
     await withTransaction(async (tx) => {
-      await assertAdministrator(actor, tx);
+      await assertAdministrator(actor, orgId, tx);
       await tx.query(
         `
-          INSERT INTO teams (id, name, created_at, updated_at)
-          VALUES ($1, $2, $3, $3)
+          INSERT INTO teams (id, organization_id, name, created_at, updated_at)
+          VALUES ($1, $2, $3, $4, $4)
         `,
-        [id, parsed.name, now],
+        [id, orgId, parsed.name, now],
       );
       await recordSystemAuditEvent(
         {
-          ...auditContext(actor),
+          ...auditContext(actor, orgId),
           createdAt: now,
           event: "team_created",
           metadata: { teamId: id, teamName: parsed.name },
@@ -218,27 +294,37 @@ export async function updateTeam(
   teamId: string,
   input: unknown,
   database: DbPool = getDb(),
+  organizationId?: string,
 ): Promise<void> {
   const parsed = parseInput(updateTeamSchema, input);
+  const orgId = await resolveTeamOrgId(
+    actor.userId,
+    organizationId ?? actor.organizationId,
+    database,
+  );
   const now = Math.floor(Date.now() / 1000);
 
   try {
     await withTransaction(async (tx) => {
-      await assertAdministrator(actor, tx);
+      await assertAdministrator(actor, orgId, tx);
 
-      const team = await lockTeam(teamId, tx);
+      const team = await lockTeam(teamId, orgId, tx);
 
       if (parsed.name === team.name) {
         return;
       }
 
       await tx.query(
-        `UPDATE teams SET name = $1, updated_at = $2 WHERE id = $3`,
-        [parsed.name, now, teamId],
+        `
+          UPDATE teams
+          SET name = $1, updated_at = $2
+          WHERE id = $3 AND organization_id = $4
+        `,
+        [parsed.name, now, teamId, orgId],
       );
       await recordSystemAuditEvent(
         {
-          ...auditContext(actor),
+          ...auditContext(actor, orgId),
           createdAt: now,
           event: "team_updated",
           metadata: {
@@ -267,21 +353,35 @@ export async function deleteTeam(
   actor: TeamActor,
   teamId: string,
   database: DbPool = getDb(),
+  organizationId?: string,
 ): Promise<void> {
-  await withTransaction(async (tx) => {
-    await assertAdministrator(actor, tx);
+  const orgId = await resolveTeamOrgId(
+    actor.userId,
+    organizationId ?? actor.organizationId,
+    database,
+  );
 
-    const team = await lockTeam(teamId, tx);
+  await withTransaction(async (tx) => {
+    await assertAdministrator(actor, orgId, tx);
+
+    const team = await lockTeam(teamId, orgId, tx);
     const members = await queryMany<{ id: string }>(
       tx,
-      `SELECT user_id AS id FROM team_members WHERE team_id = $1`,
-      [teamId],
+      `
+        SELECT user_id AS id
+        FROM team_members
+        WHERE team_id = $1 AND organization_id = $2
+      `,
+      [teamId, orgId],
     );
 
-    await tx.query(`DELETE FROM teams WHERE id = $1`, [teamId]);
+    await tx.query(
+      `DELETE FROM teams WHERE id = $1 AND organization_id = $2`,
+      [teamId, orgId],
+    );
     await recordSystemAuditEvent(
       {
-        ...auditContext(actor),
+        ...auditContext(actor, orgId),
         event: "team_deleted",
         metadata: {
           memberCount: members.length,
@@ -295,50 +395,57 @@ export async function deleteTeam(
   }, database);
 }
 
-/** Puts the account with this email address on the team. */
+/** Puts the organisation member with this email address on the team. */
 export async function addTeamMember(
   actor: TeamActor,
   teamId: string,
   input: unknown,
   database: DbPool = getDb(),
+  organizationId?: string,
 ): Promise<TeamMember> {
   const parsed = parseInput(addTeamMemberSchema, input);
+  const orgId = await resolveTeamOrgId(
+    actor.userId,
+    organizationId ?? actor.organizationId,
+    database,
+  );
   const now = Math.floor(Date.now() / 1000);
 
   return withTransaction(async (tx) => {
-    await assertAdministrator(actor, tx);
+    await assertAdministrator(actor, orgId, tx);
 
-    const team = await lockTeam(teamId, tx);
+    const team = await lockTeam(teamId, orgId, tx);
     const member = await queryOne<TeamMember>(
       tx,
       `
-        SELECT id, name, email
-        FROM public."user"
-        WHERE lower(email) = lower($1)
+        SELECT u.id, u.name, u.email
+        FROM public.organization_memberships om
+        JOIN public."user" u ON u.id = om.user_id
+        WHERE om.organization_id = $1 AND lower(u.email) = lower($2)
       `,
-      [parsed.email],
+      [orgId, parsed.email],
     );
 
     if (!member) {
       throw new TeamError(
-        "Nobody has an account with that email address. They need one before they can join a team.",
+        "Nobody in this organisation has an account with that email address. Invite them to the organisation before adding them to a team.",
         404,
       );
     }
 
     const added = await tx.query(
       `
-        INSERT INTO team_members (team_id, user_id, added_at)
-        VALUES ($1, $2, $3)
+        INSERT INTO team_members (team_id, organization_id, user_id, added_at)
+        VALUES ($1, $2, $3, $4)
         ON CONFLICT (team_id, user_id) DO NOTHING
       `,
-      [teamId, member.id, now],
+      [teamId, orgId, member.id, now],
     );
 
     if (added.rowCount === 1) {
       await recordSystemAuditEvent(
         {
-          ...auditContext(actor),
+          ...auditContext(actor, orgId),
           createdAt: now,
           event: "team_member_added",
           metadata: {
@@ -362,24 +469,31 @@ export async function removeTeamMember(
   teamId: string,
   userId: string,
   database: DbPool = getDb(),
+  organizationId?: string,
 ): Promise<void> {
-  await withTransaction(async (tx) => {
-    await assertAdministrator(actor, tx);
+  const orgId = await resolveTeamOrgId(
+    actor.userId,
+    organizationId ?? actor.organizationId,
+    database,
+  );
 
-    const team = await lockTeam(teamId, tx);
+  await withTransaction(async (tx) => {
+    await assertAdministrator(actor, orgId, tx);
+
+    const team = await lockTeam(teamId, orgId, tx);
     const removed = await queryOne<{ email: string; name: string }>(
       tx,
       `
         WITH removed AS (
           DELETE FROM team_members
-          WHERE team_id = $1 AND user_id = $2
+          WHERE team_id = $1 AND user_id = $2 AND organization_id = $3
           RETURNING user_id
         )
         SELECT u.name, u.email
         FROM removed
         JOIN public."user" u ON u.id = removed.user_id
       `,
-      [teamId, userId],
+      [teamId, userId, orgId],
     );
 
     if (!removed) {
@@ -388,7 +502,7 @@ export async function removeTeamMember(
 
     await recordSystemAuditEvent(
       {
-        ...auditContext(actor),
+        ...auditContext(actor, orgId),
         event: "team_member_removed",
         metadata: {
           targetEmail: removed.email,

@@ -31,7 +31,9 @@ export async function GET(request: Request, context: Context) {
       }
 
       return createDownloadResponse(
-        await getSenderEnvelopeDownload(actor.userId, id, type),
+        await getSenderEnvelopeDownload(actor.userId, id, type, {
+          organizationId: actor.organizationId,
+        }),
       );
     },
   );

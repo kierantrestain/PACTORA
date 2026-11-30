@@ -5,6 +5,7 @@ import {
   getEnv,
   isHostedMode,
   isLocalDeployment,
+  isMultiTenantHosted,
   readEnv,
   type EnvSource,
 } from "./utils/env.ts";
@@ -131,7 +132,7 @@ export function decideOwnerRegistration(
 export type RegistrationView =
   | { view: "first-owner" }
   | { view: "provisioning-required"; tokenAccepted: boolean }
-  | { view: "standard"; signupRule: string | null }
+  | { createsOrganization?: boolean; view: "standard"; signupRule: string | null }
   | { view: "invitation-only" }
   | { view: "unavailable"; reason: "no_database" | "unmigrated" };
 
@@ -144,6 +145,18 @@ export async function getRegistrationView(
 
     if (state.status === "unmigrated") {
       return { reason: "unmigrated", view: "unavailable" };
+    }
+
+    // In multi-tenant hosted mode, public customer registration is always open
+    // for any valid email address (Gmail, Outlook, iCloud, corporate domains)
+    // and creates an independent organisation — never requiring a global
+    // ownership token and never exposing any other organisation's domain rules.
+    if (isMultiTenantHosted(env)) {
+      return {
+        createsOrganization: true,
+        signupRule: null,
+        view: "standard",
+      };
     }
 
     if (state.status === "fresh") {
@@ -164,6 +177,7 @@ export async function getRegistrationView(
     }
 
     return {
+      createsOrganization: false,
       signupRule:
         settings.signupMode === "open" ? null : describeSignupPolicy(settings),
       view: "standard",

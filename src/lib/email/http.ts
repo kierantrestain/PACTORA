@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 
-import { requireVerifiedSenderSession } from "../auth/route-session.ts";
+import { requireTenantSession } from "../auth/tenant.ts";
 import { logRouteError } from "../security/logging.ts";
 import {
   applyRateLimit,
@@ -11,12 +11,12 @@ import { EmailAccountError } from "./accounts.ts";
 import { OAuthFlowError } from "./oauth.ts";
 import { TemplateValidationError } from "./templates.ts";
 
-// What every /api/email route shares: a verified session, a same-origin
+// What every /api/email route shares: a verified tenant session, a same-origin
 // check on anything that changes state, JSON bodies, a rate limit, and
 // errors turned into answers that never carry a credential.
 
 type Session = Exclude<
-  Awaited<ReturnType<typeof requireVerifiedSenderSession>>,
+  Awaited<ReturnType<typeof requireTenantSession>>,
   Response
 >;
 
@@ -70,7 +70,7 @@ export async function requireEmailSession(
     );
   }
 
-  const session = await requireVerifiedSenderSession(request);
+  const session = await requireTenantSession(request);
 
   if (session instanceof Response) {
     return session;
@@ -97,6 +97,7 @@ export function actorOf(session: Session) {
   return {
     email: session.user.email,
     name: session.user.name,
+    organizationId: session.organizationId,
     userId: session.user.id,
   };
 }

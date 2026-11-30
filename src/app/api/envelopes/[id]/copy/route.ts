@@ -56,6 +56,7 @@ export async function POST(
     const result = await copyEnvelopeToDraft(session.user.id, id, {
       actorEmail: session.user.email,
       database: getDb(),
+      organizationId: session.organizationId,
     });
 
     return NextResponse.json(result, { headers: noStore, status: 201 });

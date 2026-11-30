@@ -29,7 +29,12 @@ export async function GET(request: Request, context: RouteContext) {
   const { id } = await context.params;
 
   try {
-    const document = await getBuilderDocument(session.user.id, id, getDb());
+    const document = await getBuilderDocument(
+      session.user.id,
+      id,
+      getDb(),
+      session.organizationId,
+    );
 
     if (!document) {
       throw new BuilderDocumentError("Document not found.", 404);
@@ -76,6 +81,7 @@ export async function PUT(request: Request, context: RouteContext) {
         id,
         await readJson(request),
         getDb(),
+        session.organizationId,
       ),
     );
   } catch (error) {
@@ -98,7 +104,12 @@ export async function DELETE(request: Request, context: RouteContext) {
   const { id } = await context.params;
 
   try {
-    await deleteBuilderDocument(session.user.id, id, getDb());
+    await deleteBuilderDocument(
+      session.user.id,
+      id,
+      getDb(),
+      session.organizationId,
+    );
 
     return NextResponse.json({ deletedDocumentId: id });
   } catch (error) {

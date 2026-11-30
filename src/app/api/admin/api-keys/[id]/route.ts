@@ -32,10 +32,13 @@ export async function DELETE(request: Request, context: ApiKeyRouteContext) {
       {
         email: session.user.email,
         ipAddress: getClientIpAddress(request.headers),
+        organizationId: session.organizationId,
         userAgent: getRequestUserAgent(request.headers),
         userId: session.user.id,
       },
       id,
+      undefined,
+      session.organizationId,
     );
 
     return NextResponse.json({ key }, { headers: noStore });

@@ -60,6 +60,7 @@ export async function GET(
       session.user.id,
       id,
       getDb(),
+      session.organizationId,
     );
     const thumbnail = await getEnvelopeThumbnailForUser(
       access?.ownerUserId ?? session.user.id,
@@ -67,6 +68,7 @@ export async function GET(
       {
         database: getDb(),
         ifNoneMatch: request.headers.get("if-none-match"),
+        organizationId: session.organizationId,
       },
     );
 
@@ -174,6 +176,7 @@ export async function PUT(
       session.user.id,
       id,
       getDb(),
+      session.organizationId,
     );
 
     if (access && !access.viewerIsOwner && !access.viewerIsAdmin) {
@@ -187,7 +190,7 @@ export async function PUT(
       access?.ownerUserId ?? session.user.id,
       id,
       body,
-      { database: getDb() },
+      { database: getDb(), organizationId: session.organizationId },
     );
 
     return new Response(null, { headers: privateNoStore, status: 204 });

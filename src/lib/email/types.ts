@@ -42,6 +42,8 @@ export type TransactionalEmailMessage = {
    */
   envelopeId?: string;
   htmlBody?: string;
+  /** Organisation scope for tenant-isolated routing, templates and delivery logs. */
+  organizationId?: string | null;
   replyTo?: string;
   /** The person on whose behalf agreement mail is sent. */
   senderUserId?: string;

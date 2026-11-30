@@ -13,6 +13,11 @@ import {
   type DbExecutor,
   type DbPool,
 } from "./db/connection.ts";
+import {
+  getDefaultInstallOrganizationId,
+  getPrimaryOrganizationIdForUser,
+  isOrgAdminRole,
+} from "./organizations.ts";
 import { recordSystemAuditEvent } from "./services/system-audit.ts";
 
 // API keys for the public API. An administrator creates one in Settings,
@@ -48,6 +53,7 @@ export type ApiKeySummary = {
   id: string;
   lastUsedAt: number | null;
   name: string;
+  organizationId: string;
   /**
    * Whether the owner has asked to close their account. Their keys are
    * turned away from then on and are deleted with the account.
@@ -67,6 +73,7 @@ export type ApiKeyPrincipal = {
     name: string;
     scope: ApiKeyScope;
   };
+  organizationId: string;
   user: {
     email: string;
     id: string;
@@ -77,12 +84,14 @@ export type ApiKeyPrincipal = {
 type Actor = {
   email: string;
   ipAddress?: string | null;
+  organizationId?: string;
   userAgent?: string | null;
   userId: string;
 };
 
 const SUMMARY_COLUMNS = `
   k.id,
+  k.organization_id AS "organizationId",
   k.user_id AS "userId",
   k.name,
   k.prefix,
@@ -166,18 +175,41 @@ export function parseApiKeyExpiry(value: unknown): number | null | undefined {
     : undefined;
 }
 
-function isAdminRow(row: { role: string } | null): boolean {
-  return row?.role === "admin";
+async function resolveApiKeyOrganizationId(
+  userId: string | null | undefined,
+  organizationId: string | undefined,
+  database: DbExecutor,
+): Promise<string> {
+  if (organizationId) {
+    return organizationId;
+  }
+
+  if (userId) {
+    const primary = await getPrimaryOrganizationIdForUser(userId, database);
+
+    if (primary) {
+      return primary;
+    }
+  }
+
+  const fallback = await getDefaultInstallOrganizationId(database);
+
+  if (!fallback) {
+    throw new ApiKeyError("No organisation found.", 400);
+  }
+
+  return fallback;
 }
 
 /**
- * Creates a key for the administrator `actor`. Returns the key itself, which
- * is never stored and cannot be shown again, and its summary.
+ * Creates a key for the organisation administrator `actor`. Returns the key
+ * itself, which is never stored and cannot be shown again, and its summary.
  */
 export async function createApiKey(
   actor: Actor,
   input: { expiresInDays: number | null; name: string; scope: ApiKeyScope },
   database: DbPool = getDb(),
+  organizationId?: string,
 ): Promise<{ key: string; summary: ApiKeySummary }> {
   const key = generateApiKey();
   const createdAt = nowInSeconds();
@@ -186,20 +218,28 @@ export async function createApiKey(
     input.expiresInDays === null
       ? null
       : createdAt + input.expiresInDays * DAY_IN_SECONDS;
+  const orgId = await resolveApiKeyOrganizationId(
+    actor.userId,
+    organizationId ?? actor.organizationId,
+    database,
+  );
 
   // The summary is read in the same transaction, so a failed read undoes
   // the key instead of leaving one live whose secret was never shown.
   const summary = await withTransaction(async (tx) => {
     // Held while counting, so two requests at once cannot both slip under
-    // the limit, and while the role is checked, so a removal that lands at
-    // the same moment is seen.
-    const owner = await queryOne<{ role: string }>(
+    // the limit, and while the membership role is checked, so a removal that
+    // lands at the same moment is seen.
+    const membership = await queryOne<{ role: string }>(
       tx,
-      `SELECT role FROM "user" WHERE id = $1 FOR UPDATE`,
-      [actor.userId],
+      `SELECT role
+       FROM public.organization_memberships
+       WHERE organization_id = $1 AND user_id = $2
+       FOR UPDATE`,
+      [orgId, actor.userId],
     );
 
-    if (!isAdminRow(owner)) {
+    if (!isOrgAdminRole(membership?.role)) {
       throw new ApiKeyError("Only an administrator can do this.", 403);
     }
 
@@ -208,11 +248,12 @@ export async function createApiKey(
       `
         SELECT count(*)::int AS count
         FROM api_keys
-        WHERE user_id = $1
+        WHERE organization_id = $1
+          AND user_id = $2
           AND revoked_at IS NULL
-          AND (expires_at IS NULL OR expires_at > $2)
+          AND (expires_at IS NULL OR expires_at > $3)
       `,
-      [actor.userId, createdAt],
+      [orgId, actor.userId, createdAt],
     );
 
     if ((active?.count ?? 0) >= MAX_API_KEYS_PER_USER) {
@@ -225,11 +266,13 @@ export async function createApiKey(
     await tx.query(
       `
         INSERT INTO api_keys (
-          id, user_id, name, prefix, key_hash, scope, created_at, expires_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+          id, organization_id, user_id, name, prefix, key_hash, scope,
+          created_at, expires_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
       `,
       [
         id,
+        orgId,
         actor.userId,
         input.name,
         key.slice(0, DISPLAY_PREFIX_LENGTH),
@@ -253,12 +296,13 @@ export async function createApiKey(
           prefix: key.slice(0, DISPLAY_PREFIX_LENGTH),
           scope: input.scope,
         },
+        organizationId: orgId,
         userAgent: actor.userAgent ?? null,
       },
       tx,
     );
 
-    const created = await getApiKeySummary(id, tx);
+    const created = await getApiKeySummary(id, tx, orgId);
 
     if (!created) {
       throw new Error("A key that was just created could not be read back.");
@@ -273,7 +317,21 @@ export async function createApiKey(
 async function getApiKeySummary(
   id: string,
   database: DbExecutor,
+  organizationId?: string,
 ): Promise<ApiKeySummary | null> {
+  if (organizationId !== undefined) {
+    return queryOne<ApiKeySummary>(
+      database,
+      `
+        SELECT ${SUMMARY_COLUMNS}
+        FROM api_keys k
+        JOIN "user" u ON u.id = k.user_id
+        WHERE k.id = $1 AND k.organization_id = $2
+      `,
+      [id, organizationId],
+    );
+  }
+
   return queryOne<ApiKeySummary>(
     database,
     `
@@ -290,14 +348,22 @@ async function getApiKeySummary(
 export const LISTED_REVOKED_API_KEYS = 50;
 
 /**
- * Every key on the install that is not revoked (expired ones too, so none
- * that could still matter is ever out of sight), newest first, then the
- * most recently revoked. Administrators manage each other's keys, since a
- * key acts for the organization.
+ * Every key in the organisation that is not revoked (expired ones too, so
+ * none that could still matter is ever out of sight), newest first, then
+ * the most recently revoked. Administrators manage each other's keys within
+ * their own organisation.
  */
 export async function listApiKeys(
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<ApiKeySummary[]> {
+  const orgId =
+    organizationId ?? (await getDefaultInstallOrganizationId(database));
+
+  if (!orgId) {
+    return [];
+  }
+
   // One statement, so both groups come from the same moment: a key revoked
   // while the list is read shows once, not as both working and revoked.
   return queryMany<ApiKeySummary>(
@@ -306,46 +372,51 @@ export async function listApiKeys(
       WITH listed AS (
         SELECT id, 0 AS list_group, created_at AS sorted_by
         FROM api_keys
-        WHERE revoked_at IS NULL
+        WHERE organization_id = $2 AND revoked_at IS NULL
         UNION ALL
         (
           SELECT id, 1 AS list_group, revoked_at AS sorted_by
           FROM api_keys
-          WHERE revoked_at IS NOT NULL
+          WHERE organization_id = $2 AND revoked_at IS NOT NULL
           ORDER BY revoked_at DESC, id
           LIMIT $1
         )
       )
       SELECT ${SUMMARY_COLUMNS}
       FROM listed l
-      JOIN api_keys k ON k.id = l.id
+      JOIN api_keys k ON k.id = l.id AND k.organization_id = $2
       JOIN "user" u ON u.id = k.user_id
       ORDER BY l.list_group, l.sorted_by DESC, k.id
     `,
-    [LISTED_REVOKED_API_KEYS],
+    [LISTED_REVOKED_API_KEYS, orgId],
   );
 }
 
-/** Revokes a key for the administrator `actor`. Revoking twice is fine. */
+/** Revokes a key for the organisation administrator `actor`. Revoking twice is fine. */
 export async function revokeApiKey(
   actor: Actor,
   keyId: string,
   database: DbPool = getDb(),
+  organizationId?: string,
 ): Promise<ApiKeySummary> {
   const revokedAt = nowInSeconds();
+  const orgId = await resolveApiKeyOrganizationId(
+    actor.userId,
+    organizationId ?? actor.organizationId,
+    database,
+  );
 
   await withTransaction(async (tx) => {
-    // Held until the revocation commits, as when a key is made, so a
-    // removal of the actor's role that lands at the same moment either
-    // waits for it or is seen here. The user row comes before the key row
-    // and the audit chain, the order a role change takes them in too.
-    const owner = await queryOne<{ role: string }>(
+    const membership = await queryOne<{ role: string }>(
       tx,
-      `SELECT role FROM "user" WHERE id = $1 FOR UPDATE`,
-      [actor.userId],
+      `SELECT role
+       FROM public.organization_memberships
+       WHERE organization_id = $1 AND user_id = $2
+       FOR UPDATE`,
+      [orgId, actor.userId],
     );
 
-    if (!isAdminRow(owner)) {
+    if (!isOrgAdminRole(membership?.role)) {
       throw new ApiKeyError("Only an administrator can do this.", 403);
     }
 
@@ -359,10 +430,10 @@ export async function revokeApiKey(
       `
         SELECT name, prefix, user_id AS "userId", revoked_at AS "revokedAt"
         FROM api_keys
-        WHERE id = $1
+        WHERE id = $1 AND organization_id = $2
         FOR UPDATE
       `,
-      [keyId],
+      [keyId, orgId],
     );
 
     if (!key) {
@@ -373,10 +444,10 @@ export async function revokeApiKey(
       return;
     }
 
-    await tx.query(`UPDATE api_keys SET revoked_at = $1 WHERE id = $2`, [
-      revokedAt,
-      keyId,
-    ]);
+    await tx.query(
+      `UPDATE api_keys SET revoked_at = $1 WHERE id = $2 AND organization_id = $3`,
+      [revokedAt, keyId, orgId],
+    );
     await recordSystemAuditEvent(
       {
         actorEmail: actor.email,
@@ -390,6 +461,7 @@ export async function revokeApiKey(
           prefix: key.prefix,
           reason: "revoked",
         },
+        organizationId: orgId,
         targetUserId: key.userId,
         userAgent: actor.userAgent ?? null,
       },
@@ -397,7 +469,7 @@ export async function revokeApiKey(
     );
   }, database);
 
-  const summary = await getApiKeySummary(keyId, database);
+  const summary = await getApiKeySummary(keyId, database, orgId);
 
   if (!summary) {
     throw new ApiKeyError("That key no longer exists.", 404);
@@ -407,9 +479,9 @@ export async function revokeApiKey(
 }
 
 /**
- * Revokes every key an account still has, inside the caller's transaction.
- * Called when the account stops being an administrator, so that making it
- * one again later does not quietly bring old keys back.
+ * Revokes every key an account still has (scoped to one organisation when
+ * `organizationId` is passed, or across all organisations on account closure),
+ * inside the caller's transaction.
  */
 export async function revokeApiKeysForUser(
   userId: string,
@@ -419,17 +491,41 @@ export async function revokeApiKeysForUser(
     email: null,
     userId: null,
   },
+  organizationId?: string,
 ): Promise<number> {
   const revokedAt = nowInSeconds();
-  const revoked = await tx.query<{ id: string; name: string; prefix: string }>(
-    `
-      UPDATE api_keys
-      SET revoked_at = $1
-      WHERE user_id = $2 AND revoked_at IS NULL
-      RETURNING id, name, prefix
-    `,
-    [revokedAt, userId],
-  );
+  const revoked =
+    organizationId !== undefined
+      ? await tx.query<{
+          id: string;
+          name: string;
+          organizationId: string;
+          prefix: string;
+        }>(
+          `
+            UPDATE api_keys
+            SET revoked_at = $1
+            WHERE user_id = $2
+              AND organization_id = $3
+              AND revoked_at IS NULL
+            RETURNING id, name, prefix, organization_id AS "organizationId"
+          `,
+          [revokedAt, userId, organizationId],
+        )
+      : await tx.query<{
+          id: string;
+          name: string;
+          organizationId: string;
+          prefix: string;
+        }>(
+          `
+            UPDATE api_keys
+            SET revoked_at = $1
+            WHERE user_id = $2 AND revoked_at IS NULL
+            RETURNING id, name, prefix, organization_id AS "organizationId"
+          `,
+          [revokedAt, userId],
+        );
 
   for (const key of revoked.rows) {
     await recordSystemAuditEvent(
@@ -444,6 +540,7 @@ export async function revokeApiKeysForUser(
           prefix: key.prefix,
           reason,
         },
+        organizationId: key.organizationId,
         targetUserId: userId,
       },
       tx,
@@ -454,10 +551,9 @@ export async function revokeApiKeysForUser(
 }
 
 /**
- * The account a presented key acts as, or null if the key is unknown,
- * revoked, expired, or belongs to someone who is no longer an
- * administrator or is closing their account. Every one of those looks the
- * same to the caller.
+ * The account and organisation a presented key acts as, or null if the key is
+ * unknown, revoked, expired, or belongs to someone who is no longer an active
+ * owner/admin of that organisation or is closing their account.
  */
 export async function authenticateApiKey(
   presented: string,
@@ -476,7 +572,8 @@ export async function authenticateApiKey(
     keyHash: string;
     lastUsedAt: number | null;
     name: string;
-    role: string;
+    organizationId: string;
+    orgRole: string;
     scope: ApiKeyScope;
     userId: string;
     userName: string;
@@ -485,6 +582,7 @@ export async function authenticateApiKey(
     `
       SELECT
         k.id,
+        k.organization_id AS "organizationId",
         k.name,
         k.scope,
         k.key_hash AS "keyHash",
@@ -492,10 +590,13 @@ export async function authenticateApiKey(
         u.id AS "userId",
         u.email,
         u.name AS "userName",
-        u.role,
-        u."emailVerified" AS "emailVerified"
+        u."emailVerified" AS "emailVerified",
+        m.role AS "orgRole"
       FROM api_keys k
       JOIN "user" u ON u.id = k.user_id
+      JOIN public.organization_memberships m
+        ON m.organization_id = k.organization_id
+       AND m.user_id = k.user_id
       WHERE k.key_hash = $1
         AND k.revoked_at IS NULL
         AND (k.expires_at IS NULL OR k.expires_at > $2)
@@ -508,7 +609,7 @@ export async function authenticateApiKey(
 
   if (
     !row ||
-    row.role !== "admin" ||
+    !isOrgAdminRole(row.orgRole) ||
     row.emailVerified !== true ||
     // The lookup was by hash already; this only guards against a database
     // that compares text loosely.
@@ -521,10 +622,6 @@ export async function authenticateApiKey(
     row.lastUsedAt === null ||
     now - row.lastUsedAt >= LAST_USED_WRITE_INTERVAL_SECONDS
   ) {
-    // The interval is checked again against the row as it is now, so
-    // requests at the same moment write once and an older time never
-    // replaces a newer one. The casts are needed: Postgres reads the WHERE
-    // first and cannot subtract two parameters of unknown type.
     await database
       .query(
         `
@@ -541,6 +638,7 @@ export async function authenticateApiKey(
 
   return {
     apiKey: { id: row.id, name: row.name, scope: row.scope },
+    organizationId: row.organizationId,
     user: { email: row.email, id: row.userId, name: row.userName },
   };
 }

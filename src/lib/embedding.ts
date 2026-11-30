@@ -6,6 +6,11 @@ import {
   type DbExecutor,
   type DbPool,
 } from "./db/connection.ts";
+import {
+  getDefaultInstallOrganizationId,
+  getPrimaryOrganizationIdForUser,
+  isOrgAdminRole,
+} from "./organizations.ts";
 import { hashOpaqueToken } from "./services/opaque-tokens.ts";
 import { issueSigningLink } from "./services/signing-links.ts";
 import { recordSystemAuditEvent } from "./services/system-audit.ts";
@@ -49,6 +54,7 @@ export class EmbeddingError extends Error {
 type Actor = {
   email: string;
   ipAddress?: string | null;
+  organizationId?: string;
   userAgent?: string | null;
   userId: string;
 };
@@ -57,51 +63,120 @@ function nowInSeconds() {
   return Math.floor(Date.now() / 1000);
 }
 
+async function resolveEmbedOrganizationId(
+  userId: string | null | undefined,
+  organizationId: string | undefined,
+  database: DbExecutor,
+): Promise<string> {
+  if (organizationId) {
+    return organizationId;
+  }
+
+  if (userId) {
+    const primary = await getPrimaryOrganizationIdForUser(userId, database);
+
+    if (primary) {
+      return primary;
+    }
+  }
+
+  const fallback = await getDefaultInstallOrganizationId(database);
+
+  if (!fallback) {
+    throw new EmbeddingError("No organisation found.", 400);
+  }
+
+  return fallback;
+}
+
 export async function listEmbedOrigins(
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<Array<{ createdAt: number; origin: string }>> {
+  const orgId =
+    organizationId ?? (await getDefaultInstallOrganizationId(database));
+
+  if (!orgId) {
+    return [];
+  }
+
   return queryMany(
     database,
     `
       SELECT origin, created_at AS "createdAt"
       FROM embed_allowed_origins
+      WHERE organization_id = $1
       ORDER BY created_at, origin
     `,
+    [orgId],
   );
 }
 
 export async function isEmbedOriginAllowed(
   origin: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<boolean> {
+  if (organizationId !== undefined) {
+    const row = await queryOne<{ origin: string }>(
+      database,
+      `SELECT origin
+       FROM embed_allowed_origins
+       WHERE organization_id = $1 AND origin = $2`,
+      [organizationId, origin],
+    );
+
+    return row !== null;
+  }
+
   const row = await queryOne<{ origin: string }>(
     database,
-    `SELECT origin FROM embed_allowed_origins WHERE origin = $1`,
+    `SELECT origin FROM embed_allowed_origins WHERE origin = $1 LIMIT 1`,
     [origin],
   );
 
   return row !== null;
 }
 
+export const isOriginAllowed = isEmbedOriginAllowed;
+
 export async function hasEmbedOrigins(
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<boolean> {
+  const orgId =
+    organizationId ?? (await getDefaultInstallOrganizationId(database));
+
+  if (!orgId) {
+    return false;
+  }
+
   const row = await queryOne<{ any: boolean }>(
     database,
-    `SELECT EXISTS (SELECT 1 FROM embed_allowed_origins) AS any`,
+    `SELECT EXISTS (
+       SELECT 1 FROM embed_allowed_origins WHERE organization_id = $1
+     ) AS any`,
+    [orgId],
   );
 
   return row?.any ?? false;
 }
 
-async function requireAdmin(actor: Actor, tx: DbExecutor) {
+async function requireAdmin(
+  actor: Actor,
+  organizationId: string,
+  tx: DbExecutor,
+) {
   const row = await queryOne<{ role: string }>(
     tx,
-    `SELECT role FROM "user" WHERE id = $1 FOR UPDATE`,
-    [actor.userId],
+    `SELECT role
+     FROM public.organization_memberships
+     WHERE organization_id = $1 AND user_id = $2
+     FOR UPDATE`,
+    [organizationId, actor.userId],
   );
 
-  if (row?.role !== "admin") {
+  if (!isOrgAdminRole(row?.role)) {
     throw new EmbeddingError("Only an administrator can do this.", 403);
   }
 }
@@ -109,8 +184,9 @@ async function requireAdmin(actor: Actor, tx: DbExecutor) {
 export async function addEmbedOrigin(
   actor: Actor,
   value: unknown,
-  options: { database?: DbPool; env?: EnvSource } = {},
+  options: { database?: DbPool; env?: EnvSource; organizationId?: string } = {},
 ): Promise<string> {
+  const database = options.database ?? getDb();
   const origin = parseEmbedOrigin(value, options.env);
 
   if (!origin) {
@@ -120,18 +196,27 @@ export async function addEmbedOrigin(
     );
   }
 
+  const orgId = await resolveEmbedOrganizationId(
+    actor.userId,
+    options.organizationId ?? actor.organizationId,
+    database,
+  );
+
   await withTransaction(async (tx) => {
-    await requireAdmin(actor, tx);
+    await requireAdmin(actor, orgId, tx);
     await tx.query(
-      `LOCK TABLE embed_allowed_origins IN SHARE ROW EXCLUSIVE MODE`,
+      `SELECT pg_advisory_xact_lock(hashtext('embed_origins:' || $1))`,
+      [orgId],
     );
 
     // A site already on the list takes no new place, so adding it again
     // succeeds and changes nothing, even when the list is full.
     const count = await queryOne<{ count: number }>(
       tx,
-      `SELECT count(*)::int AS count FROM embed_allowed_origins WHERE origin <> $1`,
-      [origin],
+      `SELECT count(*)::int AS count
+       FROM embed_allowed_origins
+       WHERE organization_id = $1 AND origin <> $2`,
+      [orgId, origin],
     );
 
     if ((count?.count ?? 0) >= MAX_EMBED_ORIGINS) {
@@ -143,11 +228,11 @@ export async function addEmbedOrigin(
 
     const inserted = await tx.query(
       `
-        INSERT INTO embed_allowed_origins (origin, created_by, created_at)
-        VALUES ($1, $2, $3)
-        ON CONFLICT DO NOTHING
+        INSERT INTO embed_allowed_origins (organization_id, origin, created_by, created_at)
+        VALUES ($1, $2, $3, $4)
+        ON CONFLICT (organization_id, origin) DO NOTHING
       `,
-      [origin, actor.userId, nowInSeconds()],
+      [orgId, origin, actor.userId, nowInSeconds()],
     );
 
     if ((inserted.rowCount ?? 0) === 1) {
@@ -158,12 +243,13 @@ export async function addEmbedOrigin(
           event: "embed_origin_added",
           ipAddress: actor.ipAddress ?? null,
           metadata: { origin },
+          organizationId: orgId,
           userAgent: actor.userAgent ?? null,
         },
         tx,
       );
     }
-  }, options.database ?? getDb());
+  }, database);
 
   return origin;
 }
@@ -172,34 +258,43 @@ export async function removeEmbedOrigin(
   actor: Actor,
   origin: string,
   database: DbPool = getDb(),
+  organizationId?: string,
 ): Promise<void> {
+  const orgId = await resolveEmbedOrganizationId(
+    actor.userId,
+    organizationId ?? actor.organizationId,
+    database,
+  );
+
   await withTransaction(async (tx) => {
-    await requireAdmin(actor, tx);
+    await requireAdmin(actor, orgId, tx);
 
     const removed = await tx.query(
-      `DELETE FROM embed_allowed_origins WHERE origin = $1`,
-      [origin],
+      `DELETE FROM embed_allowed_origins WHERE organization_id = $1 AND origin = $2`,
+      [orgId, origin],
     );
 
     if ((removed.rowCount ?? 0) === 0) {
       throw new EmbeddingError("That site is not on the list.", 404);
     }
 
-    // Links already made for the site stop working at once, opened or
-    // not. The signer's row is kept: the app can ask for a link for a
-    // site that is still allowed.
+    // Links already made for the site in THIS organisation stop working at once,
+    // opened or not. Never touch another organisation's signers.
     const now = nowInSeconds();
 
     await tx.query(
       `
-        UPDATE signers
-        SET signing_token_expires_at = LEAST(signing_token_expires_at, $2 - 1),
+        UPDATE signers s
+        SET signing_token_expires_at = LEAST(s.signing_token_expires_at, $2 - 1),
             updated_at = $2
-        WHERE embed_origin = $1
-          AND status = 'notified'
-          AND signing_token_hash IS NOT NULL
+        FROM envelopes e
+        WHERE s.envelope_id = e.id
+          AND e.organization_id = $3
+          AND s.embed_origin = $1
+          AND s.status = 'notified'
+          AND s.signing_token_hash IS NOT NULL
       `,
-      [origin, now],
+      [origin, now, orgId],
     );
 
     await recordSystemAuditEvent(
@@ -209,6 +304,7 @@ export async function removeEmbedOrigin(
         event: "embed_origin_removed",
         ipAddress: actor.ipAddress ?? null,
         metadata: { origin },
+        organizationId: orgId,
         userAgent: actor.userAgent ?? null,
       },
       tx,
@@ -231,11 +327,12 @@ export async function issueEmbedLink(
     /** The key asking for the link; the signature's evidence names it. */
     apiKeyId?: string | null;
     envelopeId: string;
+    organizationId?: string;
     origin: unknown;
     signerId: string;
     userId: string;
   },
-  options: { database?: DbPool; env?: EnvSource } = {},
+  options: { database?: DbPool; env?: EnvSource; organizationId?: string } = {},
 ): Promise<{ expiresAt: string; url: string }> {
   const database = options.database ?? getDb();
   const origin = parseEmbedOrigin(input.origin, options.env);
@@ -247,7 +344,13 @@ export async function issueEmbedLink(
     );
   }
 
-  if (!(await isEmbedOriginAllowed(origin, database))) {
+  const orgId = await resolveEmbedOrganizationId(
+    input.userId,
+    input.organizationId ?? options.organizationId,
+    database,
+  );
+
+  if (!(await isEmbedOriginAllowed(origin, database, orgId))) {
     throw new EmbeddingError(
       "origin: this site is not allowed to frame signing pages. An administrator can add it under Settings, Advanced Administration, Embedded signing.",
       403,
@@ -263,8 +366,11 @@ export async function issueEmbedLink(
     // Taken before any other lock here, so the two cannot deadlock.
     const stillAllowed = await queryOne<{ origin: string }>(
       tx,
-      `SELECT origin FROM embed_allowed_origins WHERE origin = $1 FOR SHARE`,
-      [origin],
+      `SELECT origin
+       FROM embed_allowed_origins
+       WHERE organization_id = $1 AND origin = $2
+       FOR SHARE`,
+      [orgId, origin],
     );
 
     if (!stillAllowed) {
@@ -282,10 +388,11 @@ export async function issueEmbedLink(
       tx,
       `
         SELECT delivery, status, expires_at AS "expiresAt"
-        FROM envelopes WHERE id = $1 AND user_id = $2
+        FROM envelopes
+        WHERE id = $1 AND user_id = $2 AND organization_id = $3
         FOR NO KEY UPDATE
       `,
-      [input.envelopeId, input.userId],
+      [input.envelopeId, input.userId, orgId],
     );
 
     if (!envelope) {
@@ -397,6 +504,7 @@ export async function openEmbedLink(
     expiresAt: number | null;
     id: string;
     live: boolean;
+    organizationId: string;
     originAllowed: boolean;
   }>(
     database,
@@ -406,8 +514,11 @@ export async function openEmbedLink(
         s.signing_token_expires_at AS "expiresAt",
         COALESCE(s.signing_token_hash = $1, false) AS "live",
         e.delivery, e.expires_at AS "envelopeExpiresAt",
+        e.organization_id AS "organizationId",
         EXISTS (
-          SELECT 1 FROM embed_allowed_origins a WHERE a.origin = s.embed_origin
+          SELECT 1 FROM embed_allowed_origins a
+          WHERE a.organization_id = e.organization_id
+            AND a.origin = s.embed_origin
         ) AS "originAllowed"
       FROM signers s
       JOIN envelopes e ON e.id = s.envelope_id
@@ -450,8 +561,11 @@ export async function openEmbedLink(
       // deletes this row, so it either waits and then expires the opened
       // link, or went first and the link does not open.
       const site = await tx.query(
-        `SELECT origin FROM embed_allowed_origins WHERE origin = $1 FOR SHARE`,
-        [origin],
+        `SELECT origin
+         FROM embed_allowed_origins
+         WHERE organization_id = $1 AND origin = $2
+         FOR SHARE`,
+        [row.organizationId, origin],
       );
 
       if ((site.rowCount ?? 0) === 0) {
@@ -516,14 +630,17 @@ export async function isEmbeddedEnvelope(
   envelopeId: string,
   database: DbExecutor = getDb(),
   ownerId?: string,
+  organizationId?: string,
 ): Promise<boolean> {
   const row = await queryOne<{ delivery: string }>(
     database,
     `
       SELECT delivery FROM envelopes
-      WHERE id = $1 AND ($2::text IS NULL OR user_id = $2)
+      WHERE id = $1
+        AND ($2::text IS NULL OR user_id = $2)
+        AND ($3::text IS NULL OR organization_id = $3)
     `,
-    [envelopeId, ownerId ?? null],
+    [envelopeId, ownerId ?? null, organizationId ?? null],
   );
 
   return row?.delivery === "embedded";

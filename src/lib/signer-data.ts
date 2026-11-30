@@ -10,6 +10,7 @@ import {
   queryMany,
   withTransaction,
 } from "./db/connection.ts";
+import { getDefaultInstallOrganizationId } from "./organizations.ts";
 import { deleteEnvelopesAndFiles } from "./retention.ts";
 import { emailSchema } from "./schemas/common.ts";
 import { isMissingSchemaError } from "./settings.ts";
@@ -206,9 +207,35 @@ function parseEmail(email: unknown): string {
   return parsed.data.toLowerCase();
 }
 
+async function resolveSignerDataOrgId(
+  organizationId: string | undefined,
+  database: DbExecutor,
+): Promise<string | undefined> {
+  if (organizationId !== undefined) {
+    return organizationId;
+  }
+
+  try {
+    return (await getDefaultInstallOrganizationId(database)) ?? undefined;
+  } catch (error) {
+    if (
+      isMissingSchemaError(error) ||
+      (error instanceof Error &&
+        (error.message.startsWith("Unexpected SQL") ||
+          error.message.startsWith("Unexpected query") ||
+          error.message.startsWith("Unhandled SQL")))
+    ) {
+      return undefined;
+    }
+
+    throw error;
+  }
+}
+
 async function listSignerEnvelopes(
   email: string,
   database: DbExecutor,
+  organizationId?: string,
 ): Promise<SignerEnvelopeRow[]> {
   return queryMany<SignerEnvelopeRow>(
     database,
@@ -229,22 +256,23 @@ async function listSignerEnvelopes(
         e.created_at AS "envelopeCreatedAt"
       FROM signers s
       JOIN envelopes e ON e.id = s.envelope_id
-      WHERE lower(s.email) = $1
+      WHERE lower(s.email) = $1${organizationId ? " AND e.organization_id = $2" : ""}
       ORDER BY e.created_at ASC, e.id ASC
     `,
-    [email],
+    organizationId ? [email, organizationId] : [email],
   );
 }
 
 /**
- * Stored webhook deliveries the install holds for this signer: pending ones
- * queued for their envelopes, and any delivery whose stored JSON payload names
- * them (including deliveries whose envelope was deleted earlier).
+ * Stored webhook deliveries the organisation holds for this signer: pending
+ * ones queued for their envelopes, and any delivery whose stored JSON
+ * payload names them (including deliveries whose envelope was deleted earlier).
  */
 async function listSignerWebhookDeliveries(
   email: string,
   envelopeIds: readonly string[],
   database: DbExecutor,
+  organizationId?: string,
 ): Promise<SignerWebhookDeliveryRow[]> {
   let rows: StoredWebhookDeliveryRow[];
 
@@ -262,14 +290,14 @@ async function listSignerWebhookDeliveries(
           created_at AS "createdAt",
           delivered_at AS "deliveredAt"
         FROM webhook_deliveries
-        WHERE event_type <> 'webhook.test'
+        WHERE event_type <> 'webhook.test'${organizationId ? " AND organization_id = $3" : ""}
           AND (
             envelope_id = ANY($1::text[])
             OR (payload IS NOT NULL AND strpos(lower(payload), $2) > 0)
           )
         ORDER BY created_at ASC, id ASC
       `,
-      [envelopeIds, email],
+      organizationId ? [envelopeIds, email, organizationId] : [envelopeIds, email],
     );
   } catch (error) {
     if (isMissingSchemaError(error)) {
@@ -329,9 +357,10 @@ async function deleteSignerWebhookDeliveries(
   email: string,
   erasedEnvelopeIds: readonly string[],
   database: DbExecutor,
-  options?: { inTransaction?: boolean },
+  options?: { inTransaction?: boolean; organizationId?: string },
 ): Promise<number> {
   const useSavepoint = options?.inTransaction === true;
+  const orgId = options?.organizationId;
 
   if (useSavepoint) {
     await database.query("SAVEPOINT signer_webhook_cleanup");
@@ -343,20 +372,20 @@ async function deleteSignerWebhookDeliveries(
       `
         SELECT wd.id, wd.payload
         FROM webhook_deliveries wd
-        WHERE wd.event_type <> 'webhook.test'
+        WHERE wd.event_type <> 'webhook.test'${orgId ? " AND wd.organization_id = $2" : ""}
           AND wd.payload IS NOT NULL
           AND strpos(lower(wd.payload), $1) > 0
           AND NOT EXISTS (
             SELECT 1 FROM envelopes e
-            WHERE e.id = wd.envelope_id AND e.part11
+            WHERE e.id = wd.envelope_id AND e.part11${orgId ? " AND e.organization_id = $2" : ""}
           )
           AND NOT EXISTS (
             SELECT 1 FROM envelopes e
             JOIN signers s ON s.envelope_id = e.id
-            WHERE e.id = wd.envelope_id AND lower(s.email) = $1
+            WHERE e.id = wd.envelope_id AND lower(s.email) = $1${orgId ? " AND e.organization_id = $2" : ""}
           )
       `,
-      [email],
+      orgId ? [email, orgId] : [email],
     );
     const matchingPayloadIds = candidates
       .filter((row) => extractSignerWebhookPayload(row.payload, email).matched)
@@ -373,7 +402,8 @@ async function deleteSignerWebhookDeliveries(
     const deleted = await database.query(
       `
         DELETE FROM webhook_deliveries
-        WHERE (
+        WHERE ${orgId ? "webhook_deliveries.organization_id = $4 AND (" : ""}
+        (
           webhook_deliveries.envelope_id = ANY($1::text[])
           AND NOT EXISTS (
             SELECT 1 FROM envelopes e
@@ -384,16 +414,18 @@ async function deleteSignerWebhookDeliveries(
           webhook_deliveries.id = ANY($2::text[])
           AND NOT EXISTS (
             SELECT 1 FROM envelopes e
-            WHERE e.id = webhook_deliveries.envelope_id AND e.part11
+            WHERE e.id = webhook_deliveries.envelope_id AND e.part11${orgId ? " AND e.organization_id = $4" : ""}
           )
           AND NOT EXISTS (
             SELECT 1 FROM envelopes e
             JOIN signers s ON s.envelope_id = e.id
-            WHERE e.id = webhook_deliveries.envelope_id AND lower(s.email) = $3
+            WHERE e.id = webhook_deliveries.envelope_id AND lower(s.email) = $3${orgId ? " AND e.organization_id = $4" : ""}
           )
-        )
+        )${orgId ? ")" : ""}
       `,
-      [erasedEnvelopeIds, matchingPayloadIds, email],
+      orgId
+        ? [erasedEnvelopeIds, matchingPayloadIds, email, orgId]
+        : [erasedEnvelopeIds, matchingPayloadIds, email],
     );
 
     if (useSavepoint) {
@@ -415,6 +447,64 @@ async function deleteSignerWebhookDeliveries(
   }
 }
 
+async function exportOrgEmailDeliveries(
+  email: string,
+  organizationId: string | undefined,
+  database: DbExecutor,
+): Promise<DeliveryExportRecord[]> {
+  if (!organizationId) {
+    return exportDeliveriesFor({ email }, database);
+  }
+
+  const rows = await queryMany<DeliveryExportRecord>(
+    database,
+    `
+      SELECT id, template, subject, to_address AS "toAddress", status,
+        created_at AS "createdAt", sent_at AS "sentAt"
+      FROM email_deliveries
+      WHERE organization_id = $2
+        AND lower(to_address) = lower($1)
+      ORDER BY created_at, id
+    `,
+    [email, organizationId],
+  );
+
+  return rows.map((row) => ({
+    ...row,
+    createdAt: Number(row.createdAt),
+    direction: "sent_to_you" as const,
+    sentAt: row.sentAt === null ? null : Number(row.sentAt),
+  }));
+}
+
+async function eraseOrgEmailDeliveries(
+  email: string,
+  organizationId: string | undefined,
+  keepEnvelopeIds: readonly string[],
+  database: DbExecutor,
+): Promise<number> {
+  if (!organizationId) {
+    return eraseDeliveriesFor(email, { database, keepEnvelopeIds });
+  }
+
+  const result = await database.query(
+    `
+      UPDATE email_deliveries
+      SET to_address = 'erased', subject = 'erased', encrypted_payload = NULL,
+          last_error = NULL, recovery = NULL, provider_message_id = NULL,
+          status = CASE WHEN status IN ('retrying', 'deferred', 'sending') THEN 'superseded' ELSE status END,
+          next_attempt_at = NULL,
+          updated_at = $2
+      WHERE organization_id = $4
+        AND lower(to_address) = lower($1)
+        AND (envelope_id IS NULL OR NOT (envelope_id = ANY($3::text[])))
+    `,
+    [email, Math.floor(Date.now() / 1000), keepEnvelopeIds, organizationId],
+  );
+
+  return result.rowCount ?? 0;
+}
+
 export type SignerDataExport = {
   auditEvents: Record<string, unknown>[];
   email: string;
@@ -427,55 +517,92 @@ export type SignerDataExport = {
   webhookDeliveries: SignerWebhookDeliveryRow[];
 };
 
-/** Everything stored about one signer email, as JSON. */
+/** Everything stored about one signer email within an organisation, as JSON. */
 export async function exportSignerData(
   rawEmail: unknown,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<SignerDataExport> {
   const email = parseEmail(rawEmail);
-  const envelopes = await listSignerEnvelopes(email, database);
+  const orgId = await resolveSignerDataOrgId(organizationId, database);
+  const envelopes = await listSignerEnvelopes(email, database, orgId);
   const signerIds = envelopes.map((row) => row.signerId);
   const envelopeIds = envelopes.map((row) => row.envelopeId);
   const [fields, auditEvents, webhookDeliveries, emailDeliveries] = await Promise.all([
     queryMany<Record<string, unknown>>(
       database,
-      `
-        SELECT
-          envelope_id AS "envelopeId",
-          type,
-          label,
-          input_method AS "inputMethod",
-          value,
-          checked,
-          image_key IS NOT NULL AS "hasImage",
-          submitted_at AS "submittedAt"
-        FROM fields
-        WHERE signer_id = ANY($1::text[])
-        ORDER BY envelope_id, page, y, x
-      `,
-      [signerIds],
+      orgId
+        ? `
+            SELECT
+              f.envelope_id AS "envelopeId",
+              f.type,
+              f.label,
+              f.input_method AS "inputMethod",
+              f.value,
+              f.checked,
+              f.image_key IS NOT NULL AS "hasImage",
+              f.submitted_at AS "submittedAt"
+            FROM fields f
+            JOIN envelopes e ON e.id = f.envelope_id
+            WHERE f.signer_id = ANY($1::text[])
+              AND e.organization_id = $2
+            ORDER BY f.envelope_id, f.page, f.y, f.x
+          `
+        : `
+            SELECT
+              envelope_id AS "envelopeId",
+              type,
+              label,
+              input_method AS "inputMethod",
+              value,
+              checked,
+              image_key IS NOT NULL AS "hasImage",
+              submitted_at AS "submittedAt"
+            FROM fields
+            WHERE signer_id = ANY($1::text[])
+            ORDER BY envelope_id, page, y, x
+          `,
+      orgId ? [signerIds, orgId] : [signerIds],
     ),
     queryMany<Record<string, unknown>>(
       database,
-      `
-        SELECT
-          envelope_id AS "envelopeId",
-          event,
-          actor_type AS "actorType",
-          actor_email AS "actorEmail",
-          ip_address AS "ipAddress",
-          user_agent AS "userAgent",
-          metadata,
-          created_at AS "createdAt"
-        FROM audit_events
-        WHERE envelope_id = ANY($1::text[])
-          AND (lower(actor_email) = $2 OR metadata->>'signerId' = ANY($3::text[]))
-        ORDER BY created_at, sequence NULLS LAST
-      `,
-      [envelopeIds, email, signerIds],
+      orgId
+        ? `
+            SELECT
+              ae.envelope_id AS "envelopeId",
+              ae.event,
+              ae.actor_type AS "actorType",
+              ae.actor_email AS "actorEmail",
+              ae.ip_address AS "ipAddress",
+              ae.user_agent AS "userAgent",
+              ae.metadata,
+              ae.created_at AS "createdAt"
+            FROM audit_events ae
+            JOIN envelopes e ON e.id = ae.envelope_id
+            WHERE ae.envelope_id = ANY($1::text[])
+              AND e.organization_id = $4
+              AND (lower(ae.actor_email) = $2 OR ae.metadata->>'signerId' = ANY($3::text[]))
+            ORDER BY ae.created_at, ae.sequence NULLS LAST
+          `
+        : `
+            SELECT
+              envelope_id AS "envelopeId",
+              event,
+              actor_type AS "actorType",
+              actor_email AS "actorEmail",
+              ip_address AS "ipAddress",
+              user_agent AS "userAgent",
+              metadata,
+              created_at AS "createdAt"
+            FROM audit_events
+            WHERE envelope_id = ANY($1::text[])
+              AND (lower(actor_email) = $2 OR metadata->>'signerId' = ANY($3::text[]))
+            ORDER BY created_at, sequence NULLS LAST
+          `,
+      orgId ? [envelopeIds, email, signerIds, orgId] : [envelopeIds, email, signerIds],
     ),
-    listSignerWebhookDeliveries(email, envelopeIds, database),
-    exportDeliveriesFor({ email }, database).catch((error: unknown) => {
+    listSignerWebhookDeliveries(email, envelopeIds, database, orgId),
+    exportOrgEmailDeliveries(email, orgId, database).catch((error: unknown) => {
       if (isMissingSchemaError(error)) {
         return [];
       }
@@ -509,15 +636,16 @@ export type SignerErasureResult = {
 };
 
 /**
- * Erases one signer email: drops them from drafts and deletes every
- * finished envelope they took part in, with its files, audit trail and
- * stored webhook deliveries. The caller must have confirmed that no law
- * requires those records kept.
+ * Erases one signer email within an organisation: drops them from drafts and
+ * deletes every finished envelope they took part in within that organisation,
+ * with its files, audit trail and stored webhook deliveries. Never touches
+ * another organisation's envelopes or deliveries for the same signer email.
  */
 export async function eraseSignerData(
   rawEmail: unknown,
   confirmation: unknown,
   database: DbPool = getDb(),
+  organizationId?: string,
 ): Promise<SignerErasureResult> {
   const email = parseEmail(rawEmail);
 
@@ -530,7 +658,8 @@ export async function eraseSignerData(
     );
   }
 
-  const envelopes = await listSignerEnvelopes(email, database);
+  const orgId = await resolveSignerDataOrgId(organizationId, database);
+  const envelopes = await listSignerEnvelopes(email, database, orgId);
   const drafts = envelopes.filter((row) => row.envelopeStatus === "draft");
   const allFinished = envelopes.filter((row) =>
     ["completed", "declined", "voided"].includes(row.envelopeStatus),
@@ -555,10 +684,10 @@ export async function eraseSignerData(
           const stillDrafts = await tx.query<{ id: string }>(
             `
               SELECT id FROM envelopes
-              WHERE id = ANY($1::text[]) AND status = 'draft'
+              WHERE id = ANY($1::text[]) AND status = 'draft'${orgId ? " AND organization_id = $2" : ""}
               FOR UPDATE
             `,
-            [draftEnvelopeIds],
+            orgId ? [draftEnvelopeIds, orgId] : [draftEnvelopeIds],
           );
           const draftIds = stillDrafts.rows.map((row) => row.id);
           const signers = await tx.query<{ id: string }>(
@@ -587,16 +716,31 @@ export async function eraseSignerData(
 
   // A send-to-many batch keeps why a row failed, and that reason can name
   // the signer (a Part 11 account problem does). Clear it for every
-  // envelope they are on, before finished ones are deleted and the row
-  // loses its link to them.
-  await database.query(
-    `
-      UPDATE bulk_send_batch_rows
-      SET reason = NULL
-      WHERE reason IS NOT NULL AND envelope_id = ANY($1::text[])
-    `,
-    [[...new Set(envelopes.map((row) => row.envelopeId))]],
-  );
+  // envelope they are on in this organisation, before finished ones are
+  // deleted and the row loses its link to them.
+  if (orgId) {
+    await database.query(
+      `
+        UPDATE bulk_send_batch_rows r
+        SET reason = NULL
+        FROM bulk_send_batches b
+        WHERE r.batch_id = b.id
+          AND b.organization_id = $2
+          AND r.reason IS NOT NULL
+          AND r.envelope_id = ANY($1::text[])
+      `,
+      [[...new Set(envelopes.map((row) => row.envelopeId))], orgId],
+    );
+  } else {
+    await database.query(
+      `
+        UPDATE bulk_send_batch_rows
+        SET reason = NULL
+        WHERE reason IS NOT NULL AND envelope_id = ANY($1::text[])
+      `,
+      [[...new Set(envelopes.map((row) => row.envelopeId))]],
+    );
+  }
 
   const finishedEnvelopeIds = [
     ...new Set(finished.map((row) => row.envelopeId)),
@@ -618,7 +762,7 @@ export async function eraseSignerData(
                 email,
                 finishedEnvelopeIds,
                 tx,
-                { inTransaction: true },
+                { inTransaction: true, organizationId: orgId },
               );
             },
           },
@@ -630,20 +774,23 @@ export async function eraseSignerData(
       email,
       [],
       database,
+      { organizationId: orgId },
     );
   }
 
   // The delivery log names the address too. Records about envelopes that
   // are kept (in progress, or Part 11) keep it with them; every other
-  // record keeps only that a message was sent.
-  const erasedEmailDeliveries = await eraseDeliveriesFor(email, {
-    database,
-    keepEnvelopeIds: [
+  // record in this organisation keeps only that a message was sent.
+  const erasedEmailDeliveries = await eraseOrgEmailDeliveries(
+    email,
+    orgId,
+    [
       ...keptPart11.map((row) => row.envelopeId),
       ...inProgress.map((row) => row.envelopeId),
       ...raced.map((row) => row.envelopeId),
     ],
-  }).catch((error: unknown) => {
+    database,
+  ).catch((error: unknown) => {
     if (isMissingSchemaError(error)) {
       return 0;
     }

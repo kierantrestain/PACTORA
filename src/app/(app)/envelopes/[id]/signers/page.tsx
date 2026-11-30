@@ -1,7 +1,7 @@
 import { notFound, redirect } from "next/navigation";
 
 import { SignersShell } from "@/components/envelopes/signers-shell";
-import { getAuthSession } from "@/lib/auth/server";
+import { getTenantSession } from "@/lib/auth/tenant";
 import { getDb } from "@/lib/db/connection";
 import { getDraftSignerStepDataForUser } from "@/lib/envelopes";
 
@@ -17,9 +17,14 @@ export default async function SignersPage({ params }: SignersPageProps) {
   let initialState: "error" | undefined;
 
   try {
-    const session = await getAuthSession();
-    record = session
-      ? await getDraftSignerStepDataForUser(session.user.id, id, getDb())
+    const tenant = await getTenantSession();
+    record = tenant
+      ? await getDraftSignerStepDataForUser(
+          tenant.user.id,
+          id,
+          getDb(),
+          tenant.organizationId,
+        )
       : null;
   } catch {
     initialState = "error";

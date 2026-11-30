@@ -31,7 +31,12 @@ export async function PUT(request: Request) {
   }
 
   try {
-    await setPreferredAccount(session.user.id, parsed.data.accountId);
+    await setPreferredAccount(
+      session.user.id,
+      parsed.data.accountId,
+      undefined,
+      session.organizationId,
+    );
 
     return NextResponse.json({ preferredAccountId: parsed.data.accountId });
   } catch (error) {

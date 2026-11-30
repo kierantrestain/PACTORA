@@ -190,10 +190,10 @@ function createFakeRetentionPool(
     }
 
     if (sql.startsWith("INSERT INTO pending_file_deletions")) {
-      if (sql.includes("unnest($1::text[], $2::text[])")) {
+      if (sql.includes("unnest($1::text[], $2::text[]")) {
         const keys = values[0] as string[];
         const envelopeIds = values[1] as string[];
-        const queuedAt = Number(values[2]);
+        const queuedAt = Number(values[values.length - 1]);
 
         for (let i = 0; i < keys.length; i += 1) {
           const storageKey = keys[i]!;
@@ -282,6 +282,39 @@ function createFakeRetentionPool(
         .map((row) => ({ ...row }));
 
       return queryResult(rows);
+    }
+
+    if (sql.includes("FROM public.organizations")) {
+      return queryResult([
+        {
+          id: "org_default",
+          isDefaultInstall: true,
+          part11Mode: false,
+          retentionDays: null,
+        },
+      ]);
+    }
+
+    if (
+      sql.startsWith("SELECT") &&
+      sql.includes("FROM public.organization_memberships")
+    ) {
+      const exceptUserId = String(values[1] ?? "");
+      const closingIds = new Set(state.closures.map((row) => row.userId));
+      const keeper = state.users.find(
+        (row) =>
+          row.id !== exceptUserId &&
+          row.role === "admin" &&
+          !closingIds.has(row.id),
+      );
+
+      return queryResult(keeper ? [{ id: keeper.id }] : []);
+    }
+
+    if (sql.includes("SELECT DISTINCT organization_id")) {
+      const userId = String(values[0]);
+      const hasEnvelopes = state.envelopes.some((row) => row.userId === userId);
+      return queryResult(hasEnvelopes ? [{ organizationId: "org_default" }] : []);
     }
 
     if (sql.includes("FROM \"user\" u WHERE u.id <> $1 AND u.role = 'admin'")) {
@@ -398,7 +431,9 @@ function createFakeRetentionPool(
       )
     ) {
       const userId = String(values[0]);
-      const finishedStatuses = values[1] as string[];
+      const finishedStatuses = (
+        Array.isArray(values[2]) ? values[2] : values[1]
+      ) as string[];
       const count = state.envelopes.filter(
         (row) =>
           row.userId === userId &&
@@ -417,13 +452,14 @@ function createFakeRetentionPool(
       return queryResult(rows);
     }
 
-    if (
-      sql ===
-      'SELECT id, source_pdf_key AS "sourcePdfKey" FROM templates WHERE user_id = $1'
-    ) {
+    if (sql.includes("FROM templates WHERE user_id = $1")) {
       const rows = state.templates
         .filter((row) => row.userId === values[0])
-        .map((row) => ({ id: row.id, sourcePdfKey: row.sourcePdfKey }));
+        .map((row) => ({
+          id: row.id,
+          organizationId: "org_default",
+          sourcePdfKey: row.sourcePdfKey,
+        }));
 
       return queryResult(rows);
     }

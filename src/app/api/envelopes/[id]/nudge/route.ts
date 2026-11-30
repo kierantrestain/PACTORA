@@ -65,6 +65,7 @@ export async function POST(
       },
       {
         database: getDb(),
+        organizationId: session.organizationId,
       },
     );
 

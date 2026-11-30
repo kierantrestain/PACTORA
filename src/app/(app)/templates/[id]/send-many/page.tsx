@@ -1,10 +1,10 @@
 import { notFound } from "next/navigation";
 
 import { BulkSendShell } from "@/components/templates/bulk-send-shell";
-import { getAuthSession } from "@/lib/auth/server";
+import { getTenantSession } from "@/lib/auth/tenant";
 import { exampleCsvForRoles, MAX_BULK_SEND_ROWS } from "@/lib/bulk-send-csv";
 import { getDb } from "@/lib/db/connection";
-import { getSettings } from "@/lib/settings";
+import { getOrganizationSettings } from "@/lib/settings";
 import {
   describeUnsendableTemplate,
   getTemplateForBulkSend,
@@ -23,11 +23,13 @@ export default async function BulkSendPage({ params }: BulkSendPageProps) {
   let errorMessage: string | undefined;
   let failed = false;
   let part11Mode = false;
+  const tenant = await getTenantSession();
 
   try {
-    const session = await getAuthSession();
-    const loaded = session
-      ? await getTemplateForBulkSend(session.user.id, id, getDb())
+    const loaded = tenant
+      ? await getTemplateForBulkSend(tenant.user.id, id, getDb(), {
+          organizationId: tenant.organizationId,
+        })
       : null;
     const unsendable = loaded
       ? describeUnsendableTemplate(loaded.roles, loaded.fields)
@@ -45,7 +47,9 @@ export default async function BulkSendPage({ params }: BulkSendPageProps) {
   }
 
   try {
-    part11Mode = (await getSettings()).part11Mode;
+    part11Mode = tenant
+      ? (await getOrganizationSettings(tenant.organizationId)).part11Mode
+      : false;
   } catch {
     part11Mode = false;
   }

@@ -17,7 +17,7 @@ import {
   type EnvelopeRecord,
 } from "./schemas/envelope.ts";
 import { type SignerRecord } from "./schemas/signer.ts";
-import { getBranding } from "./settings.ts";
+import { getOrganizationBranding } from "./settings.ts";
 import {
   lockEnvelopeAuditChain,
   recordAuditEvent,
@@ -51,6 +51,7 @@ type ReminderEnvelopeRow = {
   delivery: "email" | "embedded";
   expiresAt: number | null;
   id: string;
+  organizationId: string;
   ownerEmail: string;
   ownerName: string | null;
   reminderIntervalDays: number | null;
@@ -87,7 +88,7 @@ type ManualNudgeInput = {
  * daily job, because the envelope's reminder interval has passed.
  */
 type ReminderRequest =
-  | ({ kind: "manual"; userId: string } & ManualNudgeInput)
+  | ({ kind: "manual"; organizationId?: string; userId: string } & ManualNudgeInput)
   | { kind: "automatic" };
 
 type PersistedReminder = {
@@ -97,6 +98,7 @@ type PersistedReminder = {
   envelopeTitle: string;
   issuedLink: IssuedSigningLink;
   nextAvailableAt: number;
+  organizationId: string;
   previousEnvelopeUpdatedAt: number;
   previousSigner: Pick<
     ReminderSignerRow,
@@ -120,6 +122,7 @@ type SendReminderOptions = {
   database?: DbPool;
   emailService?: EmailService;
   nowUnixTimestamp?: number;
+  organizationId?: string;
 };
 
 export class ReminderMutationError extends Error {
@@ -161,13 +164,17 @@ async function getReminderEnvelope(
   envelopeId: string,
   userId: string | null,
   database: DbExecutor,
-  { lock = false }: { lock?: boolean } = {},
+  {
+    lock = false,
+    organizationId,
+  }: { lock?: boolean; organizationId?: string } = {},
 ): Promise<ReminderEnvelopeRow | null> {
   return queryOne<ReminderEnvelopeRow>(
     database,
     `
       SELECT
         e.id,
+        e.organization_id AS "organizationId",
         e.user_id AS "userId",
         e.title,
         e.status,
@@ -181,9 +188,10 @@ async function getReminderEnvelope(
       JOIN "user" u ON u.id = e.user_id
       WHERE e.id = $1
         AND ($2::text IS NULL OR e.user_id = $2)
+        AND ($3::text IS NULL OR e.organization_id = $3)
       ${lock ? "FOR NO KEY UPDATE OF e" : ""}
     `,
-    [envelopeId, userId],
+    [envelopeId, userId, organizationId ?? null],
   );
 }
 
@@ -250,6 +258,7 @@ function buildReminderEmail(input: {
   envelopeTitle: string;
   expiresAt?: number | null;
   kind: ReminderRequest["kind"];
+  organizationId: string;
   senderName: string;
   signerEmail: string;
   signerName: string;
@@ -304,7 +313,9 @@ function buildReminderEmail(input: {
         sender_name: input.senderName,
       },
     },
+    envelopeId: input.envelopeId,
     htmlBody: legalFooter.htmlBody,
+    organizationId: input.organizationId,
     subject,
     template: automatic
       ? ("automatic_reminder" as const)
@@ -344,7 +355,11 @@ async function persistReminder(
   signerId: string | null = null,
 ): Promise<PersistedReminder> {
   const userId = request.kind === "manual" ? request.userId : null;
-  const envelope = await getReminderEnvelope(envelopeId, userId, database);
+  const organizationId =
+    request.kind === "manual" ? request.organizationId : undefined;
+  const envelope = await getReminderEnvelope(envelopeId, userId, database, {
+    organizationId,
+  });
 
   if (!envelope) {
     throw new ReminderMutationError("This envelope is unavailable.", 404);
@@ -390,7 +405,7 @@ async function persistReminder(
       envelopeId,
       userId,
       tx,
-      { lock: true },
+      { lock: true, organizationId },
     );
 
     if (!persistedEnvelope) {
@@ -544,6 +559,7 @@ async function persistReminder(
       envelopeTitle: persistedEnvelope.title,
       issuedLink,
       nextAvailableAt: getManualNudgeAvailableAt(dispatchedAt),
+      organizationId: persistedEnvelope.organizationId,
       previousEnvelopeUpdatedAt: persistedEnvelope.updatedAt,
       previousSigner: {
         id: persistedSigner.id,
@@ -583,11 +599,16 @@ async function deliverReminder(
     reminderMessageId = (
       await emailService.send(
         buildReminderEmail({
-          branding: await getBranding(),
+          branding: await getOrganizationBranding(
+            persisted.organizationId,
+            process.env,
+            database,
+          ),
           envelopeId: persisted.envelopeId,
           envelopeTitle: persisted.envelopeTitle,
           expiresAt: persisted.envelopeExpiresAt,
           kind,
+          organizationId: persisted.organizationId,
           senderName: persisted.senderName,
           signerEmail: persisted.signerEmail,
           signerName: persisted.signerName,
@@ -695,11 +716,12 @@ export async function sendManualEnvelopeNudge(
     database = getDb(),
     emailService,
     nowUnixTimestamp = Math.floor(Date.now() / 1000),
+    organizationId,
   }: SendReminderOptions = {},
 ) {
   // Its signers sign in another app, which reminds them itself. A reminder
   // would also retire the link that app holds.
-  if (await isEmbeddedEnvelope(envelopeId, database, userId)) {
+  if (await isEmbeddedEnvelope(envelopeId, database, userId, organizationId)) {
     throw new ReminderMutationError(
       "This envelope is signed in another app, so PACTORA does not email its signers.",
       409,
@@ -736,7 +758,7 @@ export async function sendManualEnvelopeNudge(
     try {
       persisted = await persistReminder(
         envelopeId,
-        { ...input, kind: "manual", userId },
+        { ...input, kind: "manual", organizationId, userId },
         nowUnixTimestamp,
         database,
         signerId,

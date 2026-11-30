@@ -28,9 +28,31 @@ export const LOGO_CONTENT_TYPES = [
 
 export type LogoContentType = (typeof LOGO_CONTENT_TYPES)[number];
 
-export function buildBrandLogoPath(version: string): string {
-  return `${BRAND_LOGO_PATH}?v=${encodeURIComponent(version)}`;
+export function buildBrandLogoPath(
+  version: string,
+  organizationId?: string | null,
+): string {
+  const params = new URLSearchParams();
+  if (organizationId) {
+    params.set("org", organizationId);
+  }
+  params.set("v", version);
+  return `${BRAND_LOGO_PATH}?${params.toString()}`;
 }
+
+/** Neutral PACTORA branding for public auth screens in multi-tenant hosted mode. */
+export const PLATFORM_BRANDING: Branding = {
+  brandColor: null,
+  contactUrl: null,
+  hosted: false,
+  logoUrl: null,
+  organizationName: null,
+  privacyUrl: null,
+  productName: SIGNUDOC_NAME,
+  signupAvailable: true,
+  supportAddress: null,
+  termsUrl: null,
+};
 
 export type Branding = {
   /** The install's own color as "#rrggbb", or null for the default violet. */
@@ -68,7 +90,10 @@ export const HOSTED_BRANDING: Branding = {
   termsUrl: "/terms",
 };
 
-export function buildBranding(settings: ResolvedSettings): Branding {
+export function buildBranding(
+  settings: ResolvedSettings,
+  options: { organizationId?: string | null } = {},
+): Branding {
   const signupAvailable =
     settings.signupMode === "open" ||
     (settings.signupMode === "domains" &&
@@ -91,7 +116,7 @@ export function buildBranding(settings: ResolvedSettings): Branding {
     logoUrl:
       settings.logoVersion === null
         ? null
-        : buildBrandLogoPath(settings.logoVersion),
+        : buildBrandLogoPath(settings.logoVersion, options.organizationId),
     organizationName,
     privacyUrl: settings.privacyUrl,
     productName: organizationName ?? SIGNUDOC_NAME,

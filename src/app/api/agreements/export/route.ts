@@ -48,7 +48,7 @@ export async function GET(request: Request) {
       session.user.id,
       parseAgreementListFilters(new URL(request.url).searchParams),
       getDb(),
-      { now },
+      { now, organizationId: session.organizationId },
     );
 
     return new Response(buildAgreementsCsv(agreements), {

@@ -345,9 +345,14 @@ Sign-in, sign-up, password reset, the signing pages, uploads and sending are rat
 
 Sign-in, sign-up, password reset, verification email, registration, invitations and the contact form are rate limited in Postgres, so the limits hold across every instance. Better Auth adds its own limits and a lockout after ten wrong passwords. Vercel BotID was removed in 1.1 because its package declares no licence; put Vercel Firewall or your own WAF in front for more.
 
-## Hosted mode
+## Hosted mode and deployment models
 
-`HOSTED_MODE=1` runs PACTORA as a public service under its own name: the landing page at `/`, the built-in terms, privacy, contact and accessibility pages, and sign-up open to anyone. Leave it unset for an install that belongs to one organization.
+PACTORA V1.2 explicitly separates **hosted multi-tenant** deployments from **dedicated self-hosted** installations using `PACTORA_DEPLOYMENT_MODE`:
+
+- `PACTORA_DEPLOYMENT_MODE=hosted` (default on Vercel unless `PACTORA_ACCESS_PROTECTED=1` or `self-hosted` is set; legacy `HOSTED_MODE=1` is also supported): runs PACTORA as a multi-tenant commercial platform. Public registration at `/signup` accepts any valid email address (Gmail, Outlook, iCloud, corporate domains), requires email verification, and transactionally creates an independent isolated organisation with the registering user as its `owner` (never a platform administrator). Email-domain restrictions are optional per-organisation invitation policies and are never exposed on public signup.
+- `PACTORA_DEPLOYMENT_MODE=self-hosted` (default for Docker and local development): runs PACTORA as a dedicated customer-controlled installation with initial owner provisioning (`OWNER_PROVISIONING_TOKEN` or `npm run owner:provision`), perpetual licensing, and zero dependency on the hosted PACTORA service.
+
+See [PACTORA V1.2 Multi-Tenant Architecture & Migration](pactora/v1.2-multi-tenant.md) for tenant isolation details, PostgreSQL RLS, and V1.1 → V1.2 migration verification (`npm run db:verify-v1.2`).
 
 ## Run it with Docker
 

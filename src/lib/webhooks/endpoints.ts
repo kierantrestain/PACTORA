@@ -9,6 +9,11 @@ import {
   type DbPool,
 } from "../db/connection.ts";
 import {
+  getDefaultInstallOrganizationId,
+  getPrimaryOrganizationIdForUser,
+  isOrgAdminRole,
+} from "../organizations.ts";
+import {
   decryptPrivateKey,
   encryptPrivateKey,
   secretKeyFor,
@@ -47,6 +52,7 @@ export type WebhookEndpoint = {
   enabled: boolean;
   events: WebhookEventType[];
   id: string;
+  organizationId: string;
   /** When the secret before the last rotation stops signing, or null. */
   previousSecretExpiresAt: number | null;
   updatedAt: number;
@@ -56,12 +62,14 @@ export type WebhookEndpoint = {
 export type WebhookActor = {
   email: string;
   ipAddress?: string | null;
+  organizationId?: string;
   userAgent?: string | null;
   userId: string;
 };
 
 const ENDPOINT_COLUMNS = `
   id,
+  organization_id AS "organizationId",
   url,
   description,
   events,
@@ -103,24 +111,58 @@ export function parseWebhookDescription(value: unknown): string | null {
   return description.length <= 200 ? description : null;
 }
 
-async function requireAdmin(actor: WebhookActor, tx: DbExecutor) {
+async function resolveWebhookOrganizationId(
+  userId: string | null | undefined,
+  organizationId: string | undefined,
+  database: DbExecutor,
+): Promise<string> {
+  if (organizationId) {
+    return organizationId;
+  }
+
+  if (userId) {
+    const primary = await getPrimaryOrganizationIdForUser(userId, database);
+
+    if (primary) {
+      return primary;
+    }
+  }
+
+  const fallback = await getDefaultInstallOrganizationId(database);
+
+  if (!fallback) {
+    throw new WebhookEndpointError("No organisation found.", 400);
+  }
+
+  return fallback;
+}
+
+async function requireAdmin(
+  actor: WebhookActor,
+  organizationId: string,
+  tx: DbExecutor,
+) {
   // Locked, so a role removal that lands at the same moment is seen.
   const row = await queryOne<{ role: string }>(
     tx,
-    `SELECT role FROM "user" WHERE id = $1 FOR UPDATE`,
-    [actor.userId],
+    `SELECT role
+     FROM public.organization_memberships
+     WHERE organization_id = $1 AND user_id = $2
+     FOR UPDATE`,
+    [organizationId, actor.userId],
   );
 
-  if (row?.role !== "admin") {
+  if (!isOrgAdminRole(row?.role)) {
     throw new WebhookEndpointError("Only an administrator can do this.", 403);
   }
 }
 
-function auditFields(actor: WebhookActor) {
+function auditFields(actor: WebhookActor, organizationId: string) {
   return {
     actorEmail: actor.email,
     actorUserId: actor.userId,
     ipAddress: actor.ipAddress ?? null,
+    organizationId,
     userAgent: actor.userAgent ?? null,
   };
 }
@@ -139,17 +181,40 @@ function checkedUrl(value: unknown, env: EnvSource): string {
 
 export async function listWebhookEndpoints(
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<WebhookEndpoint[]> {
+  const orgId =
+    organizationId ?? (await getDefaultInstallOrganizationId(database));
+
+  if (!orgId) {
+    return [];
+  }
+
   return queryMany<WebhookEndpoint>(
     database,
-    `SELECT ${ENDPOINT_COLUMNS} FROM webhook_endpoints ORDER BY created_at, id`,
+    `SELECT ${ENDPOINT_COLUMNS}
+     FROM webhook_endpoints
+     WHERE organization_id = $1
+     ORDER BY created_at, id`,
+    [orgId],
   );
 }
 
 export async function getWebhookEndpoint(
   id: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<WebhookEndpoint | null> {
+  if (organizationId !== undefined) {
+    return queryOne<WebhookEndpoint>(
+      database,
+      `SELECT ${ENDPOINT_COLUMNS}
+       FROM webhook_endpoints
+       WHERE id = $1 AND organization_id = $2`,
+      [id, organizationId],
+    );
+  }
+
   return queryOne<WebhookEndpoint>(
     database,
     `SELECT ${ENDPOINT_COLUMNS} FROM webhook_endpoints WHERE id = $1`,
@@ -161,27 +226,39 @@ export async function getWebhookEndpoint(
 export async function createWebhookEndpoint(
   actor: WebhookActor,
   input: { description: string; events: WebhookEventType[]; url: unknown },
-  options: { database?: DbPool; env?: EnvSource } = {},
+  options: { database?: DbPool; env?: EnvSource; organizationId?: string } = {},
 ): Promise<{ endpoint: WebhookEndpoint; secret: string }> {
+  const database = options.database ?? getDb();
   const env = options.env ?? process.env;
   const url = checkedUrl(input.url, env);
   const secret = generateWebhookSecret();
   const id = `we_${randomUUID().replaceAll("-", "")}`;
   const createdAt = nowInSeconds();
+  const orgId = await resolveWebhookOrganizationId(
+    actor.userId,
+    options.organizationId ?? actor.organizationId,
+    database,
+  );
 
   const endpoint = await withTransaction(async (tx) => {
-    await requireAdmin(actor, tx);
-    // One at a time, so two requests cannot both slip under the limit.
-    await tx.query(`LOCK TABLE webhook_endpoints IN SHARE ROW EXCLUSIVE MODE`);
+    await requireAdmin(actor, orgId, tx);
+    // One at a time per organisation, so two requests cannot both slip under the limit.
+    await tx.query(
+      `SELECT pg_advisory_xact_lock(hashtext('webhook_endpoints:' || $1))`,
+      [orgId],
+    );
 
     const count = await queryOne<{ count: number }>(
       tx,
-      `SELECT count(*)::int AS count FROM webhook_endpoints`,
+      `SELECT count(*)::int AS count
+       FROM webhook_endpoints
+       WHERE organization_id = $1`,
+      [orgId],
     );
 
     if ((count?.count ?? 0) >= MAX_WEBHOOK_ENDPOINTS) {
       throw new WebhookEndpointError(
-        `An install can have up to ${String(MAX_WEBHOOK_ENDPOINTS)} webhook endpoints. Remove one first.`,
+        `An organisation can have up to ${String(MAX_WEBHOOK_ENDPOINTS)} webhook endpoints. Remove one first.`,
         409,
       );
     }
@@ -190,13 +267,14 @@ export async function createWebhookEndpoint(
       tx,
       `
         INSERT INTO webhook_endpoints (
-          id, url, description, secret_encrypted, events, enabled,
-          created_by, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, true, $6, $7, $7)
+          id, organization_id, url, description, secret_encrypted, events,
+          enabled, created_by, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, true, $7, $8, $8)
         RETURNING ${ENDPOINT_COLUMNS}
       `,
       [
         id,
+        orgId,
         url,
         input.description,
         sealWebhookSecret(secret, env),
@@ -208,7 +286,7 @@ export async function createWebhookEndpoint(
 
     await recordSystemAuditEvent(
       {
-        ...auditFields(actor),
+        ...auditFields(actor, orgId),
         createdAt,
         event: "webhook_endpoint_created",
         metadata: { endpointId: id, events: input.events, url },
@@ -217,7 +295,7 @@ export async function createWebhookEndpoint(
     );
 
     return created!;
-  }, options.database ?? getDb());
+  }, database);
 
   return { endpoint, secret };
 }
@@ -232,19 +310,28 @@ export async function updateWebhookEndpoint(
     events?: WebhookEventType[];
     url?: unknown;
   },
-  options: { database?: DbPool; env?: EnvSource } = {},
+  options: { database?: DbPool; env?: EnvSource; organizationId?: string } = {},
 ): Promise<WebhookEndpoint> {
+  const database = options.database ?? getDb();
   const env = options.env ?? process.env;
   const url = input.url === undefined ? undefined : checkedUrl(input.url, env);
   const updatedAt = nowInSeconds();
+  const orgId = await resolveWebhookOrganizationId(
+    actor.userId,
+    options.organizationId ?? actor.organizationId,
+    database,
+  );
 
   return withTransaction(async (tx) => {
-    await requireAdmin(actor, tx);
+    await requireAdmin(actor, orgId, tx);
 
     const before = await queryOne<WebhookEndpoint>(
       tx,
-      `SELECT ${ENDPOINT_COLUMNS} FROM webhook_endpoints WHERE id = $1 FOR UPDATE`,
-      [id],
+      `SELECT ${ENDPOINT_COLUMNS}
+       FROM webhook_endpoints
+       WHERE id = $1 AND organization_id = $2
+       FOR UPDATE`,
+      [id, orgId],
     );
 
     if (!before) {
@@ -256,7 +343,7 @@ export async function updateWebhookEndpoint(
       `
         UPDATE webhook_endpoints
         SET url = $2, description = $3, events = $4, enabled = $5, updated_at = $6
-        WHERE id = $1
+        WHERE id = $1 AND organization_id = $7
         RETURNING ${ENDPOINT_COLUMNS}
       `,
       [
@@ -266,6 +353,7 @@ export async function updateWebhookEndpoint(
         input.events ?? before.events,
         input.enabled ?? before.enabled,
         updatedAt,
+        orgId,
       ],
     );
     const changed: Record<string, unknown> = {};
@@ -283,7 +371,7 @@ export async function updateWebhookEndpoint(
     if (Object.keys(changed).length > 0) {
       await recordSystemAuditEvent(
         {
-          ...auditFields(actor),
+          ...auditFields(actor, orgId),
           createdAt: updatedAt,
           event: "webhook_endpoint_changed",
           metadata: { endpointId: id, url: after!.url, ...changed },
@@ -293,7 +381,7 @@ export async function updateWebhookEndpoint(
     }
 
     return after!;
-  }, options.database ?? getDb());
+  }, database);
 }
 
 /**
@@ -306,14 +394,20 @@ export async function updateWebhookEndpoint(
 export async function rotateWebhookSecret(
   actor: WebhookActor,
   id: string,
-  options: { database?: DbPool; env?: EnvSource } = {},
+  options: { database?: DbPool; env?: EnvSource; organizationId?: string } = {},
 ): Promise<{ endpoint: WebhookEndpoint; secret: string }> {
+  const database = options.database ?? getDb();
   const env = options.env ?? process.env;
   const secret = generateWebhookSecret();
   const rotatedAt = nowInSeconds();
+  const orgId = await resolveWebhookOrganizationId(
+    actor.userId,
+    options.organizationId ?? actor.organizationId,
+    database,
+  );
 
   return withTransaction(async (tx) => {
-    await requireAdmin(actor, tx);
+    await requireAdmin(actor, orgId, tx);
 
     const endpoint = await queryOne<WebhookEndpoint>(
       tx,
@@ -324,6 +418,7 @@ export async function rotateWebhookSecret(
             secret_encrypted = $3,
             updated_at = $4
         WHERE id = $1
+          AND organization_id = $5
           AND (previous_secret_expires_at IS NULL
             OR previous_secret_expires_at <= $4)
         RETURNING ${ENDPOINT_COLUMNS}
@@ -333,6 +428,7 @@ export async function rotateWebhookSecret(
         rotatedAt + SECRET_ROTATION_OVERLAP_SECONDS,
         sealWebhookSecret(secret, env),
         rotatedAt,
+        orgId,
       ],
     );
 
@@ -343,9 +439,10 @@ export async function rotateWebhookSecret(
         tx,
         `
           SELECT previous_secret_expires_at AS "previousSecretExpiresAt"
-          FROM webhook_endpoints WHERE id = $1
+          FROM webhook_endpoints
+          WHERE id = $1 AND organization_id = $2
         `,
-        [id],
+        [id, orgId],
       );
 
       if (!existing) {
@@ -360,7 +457,7 @@ export async function rotateWebhookSecret(
 
     await recordSystemAuditEvent(
       {
-        ...auditFields(actor),
+        ...auditFields(actor, orgId),
         createdAt: rotatedAt,
         event: "webhook_endpoint_changed",
         metadata: { endpointId: id, secretRotated: true, url: endpoint.url },
@@ -369,7 +466,7 @@ export async function rotateWebhookSecret(
     );
 
     return { endpoint, secret };
-  }, options.database ?? getDb());
+  }, database);
 }
 
 /** Removes an endpoint and its delivery log. */
@@ -377,14 +474,23 @@ export async function deleteWebhookEndpoint(
   actor: WebhookActor,
   id: string,
   database: DbPool = getDb(),
+  organizationId?: string,
 ): Promise<void> {
+  const orgId = await resolveWebhookOrganizationId(
+    actor.userId,
+    organizationId ?? actor.organizationId,
+    database,
+  );
+
   await withTransaction(async (tx) => {
-    await requireAdmin(actor, tx);
+    await requireAdmin(actor, orgId, tx);
 
     const removed = await queryOne<{ url: string }>(
       tx,
-      `DELETE FROM webhook_endpoints WHERE id = $1 RETURNING url`,
-      [id],
+      `DELETE FROM webhook_endpoints
+       WHERE id = $1 AND organization_id = $2
+       RETURNING url`,
+      [id, orgId],
     );
 
     if (!removed) {
@@ -393,7 +499,7 @@ export async function deleteWebhookEndpoint(
 
     await recordSystemAuditEvent(
       {
-        ...auditFields(actor),
+        ...auditFields(actor, orgId),
         event: "webhook_endpoint_deleted",
         metadata: { endpointId: id, url: removed.url },
       },

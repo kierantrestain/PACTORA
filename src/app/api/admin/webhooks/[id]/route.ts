@@ -52,12 +52,17 @@ export function PATCH(request: Request, context: RouteContext) {
         );
       }
 
-      const endpoint = await updateWebhookEndpoint(actor, id, {
-        description,
-        enabled: body.enabled as boolean | undefined,
-        events,
-        url: body.url,
-      });
+      const endpoint = await updateWebhookEndpoint(
+        actor,
+        id,
+        {
+          description,
+          enabled: body.enabled as boolean | undefined,
+          events,
+          url: body.url,
+        },
+        { organizationId: actor.organizationId },
+      );
 
       return NextResponse.json({ endpoint }, { headers: noStore });
     },
@@ -71,7 +76,7 @@ export function DELETE(request: Request, context: RouteContext) {
     async (actor) => {
       const { id } = await context.params;
 
-      await deleteWebhookEndpoint(actor, id);
+      await deleteWebhookEndpoint(actor, id, undefined, actor.organizationId);
 
       return NextResponse.json({ deleted: true }, { headers: noStore });
     },

@@ -3,6 +3,7 @@ import { crc32, inflateSync } from "node:zlib";
 
 import { MAX_LOGO_BYTES, type LogoContentType } from "./branding.ts";
 import { getDb, queryOne, type DbExecutor } from "./db/connection.ts";
+import { getDefaultInstallOrganizationId } from "./organizations.ts";
 import { invalidateSettingsCache, isMissingSchemaError } from "./settings.ts";
 
 // The install's logo: one small image, kept in the settings row.
@@ -481,7 +482,8 @@ type LogoRow = {
 };
 
 /**
- * Stores the logo, replacing any there was, and returns its version.
+ * Stores the logo for an organisation (or the default install when omitted),
+ * replacing any there was, and returns its version.
  *
  * The version is the start of the image's hash. The address the logo is
  * served at carries it and is cached for good, so a different image always
@@ -491,74 +493,214 @@ export async function saveBrandLogo(
   bytes: Uint8Array,
   database: DbExecutor = getDb(),
   now = Math.floor(Date.now() / 1000),
+  organizationId?: string,
 ): Promise<string> {
   const contentType = checkLogoUpload(bytes);
   const version = createHash("sha256").update(bytes).digest("hex").slice(0, 16);
+  const buffer = Buffer.from(bytes);
 
-  // An install that was never set up has no settings row. Sign-up stays as
-  // it was without one: open.
-  await database.query(
-    `
-      insert into public.app_settings (
-        id,
-        signup_mode,
-        logo_content_type,
-        logo_data,
-        logo_hash,
-        created_at,
-        updated_at
-      )
-      values (true, 'open', $1, $2, $3, $4, $4)
-      on conflict (id) do update set
-        logo_content_type = excluded.logo_content_type,
-        logo_data = excluded.logo_data,
-        logo_hash = excluded.logo_hash,
-        updated_at = excluded.updated_at
-    `,
-    [contentType, Buffer.from(bytes), version, now],
-  );
+  let syncLegacyAppSettings = true;
 
-  invalidateSettingsCache();
+  if (organizationId) {
+    const updated = await queryOne<{ is_default_install: boolean }>(
+      database,
+      `
+        update public.organizations
+        set
+          logo_content_type = $1,
+          logo_data = $2,
+          logo_hash = $3,
+          updated_at = $4
+        where id = $5
+        returning is_default_install
+      `,
+      [contentType, buffer, version, now, organizationId],
+    );
+
+    if (!updated) {
+      throw new BrandLogoError("Organisation not found.", 404);
+    }
+
+    syncLegacyAppSettings = updated.is_default_install;
+  } else {
+    const defaultOrgId = await getDefaultInstallOrganizationId(database).catch(
+      (error: unknown) => {
+        if (isMissingSchemaError(error)) {
+          return null;
+        }
+
+        throw error;
+      },
+    );
+
+    if (defaultOrgId) {
+      await database.query(
+        `
+          update public.organizations
+          set
+            logo_content_type = $1,
+            logo_data = $2,
+            logo_hash = $3,
+            updated_at = $4
+          where id = $5
+        `,
+        [contentType, buffer, version, now, defaultOrgId],
+      );
+    }
+  }
+
+  if (syncLegacyAppSettings) {
+    // An install that was never set up has no settings row. Sign-up stays as
+    // it was without one: open.
+    await database.query(
+      `
+        insert into public.app_settings (
+          id,
+          signup_mode,
+          logo_content_type,
+          logo_data,
+          logo_hash,
+          created_at,
+          updated_at
+        )
+        values (true, 'open', $1, $2, $3, $4, $4)
+        on conflict (id) do update set
+          logo_content_type = excluded.logo_content_type,
+          logo_data = excluded.logo_data,
+          logo_hash = excluded.logo_hash,
+          updated_at = excluded.updated_at
+      `,
+      [contentType, buffer, version, now],
+    );
+  }
+
+  invalidateSettingsCache(organizationId);
 
   return version;
 }
 
-/** Removes the logo. Nothing happens when there is none. */
+/** Removes the logo for an organisation (or default install). Nothing happens when there is none. */
 export async function removeBrandLogo(
   database: DbExecutor = getDb(),
   now = Math.floor(Date.now() / 1000),
+  organizationId?: string,
 ): Promise<void> {
-  await database.query(
-    `
-      update public.app_settings
-      set
-        logo_content_type = null,
-        logo_data = null,
-        logo_hash = null,
-        updated_at = $1
-      where id and logo_data is not null
-    `,
-    [now],
-  );
+  let syncLegacyAppSettings = true;
 
-  invalidateSettingsCache();
-}
-
-/** The stored logo, or null when there is none (or no column for it yet). */
-export async function readBrandLogo(
-  database: DbExecutor = getDb(),
-): Promise<BrandLogo | null> {
-  let row: LogoRow | null;
-
-  try {
-    row = await queryOne<LogoRow>(
+  if (organizationId) {
+    const updated = await queryOne<{ is_default_install: boolean }>(
       database,
       `
-        select logo_content_type, logo_data, logo_hash
-        from public.app_settings
-        where id
+        update public.organizations
+        set
+          logo_content_type = null,
+          logo_data = null,
+          logo_hash = null,
+          updated_at = $1
+        where id = $2
+        returning is_default_install
       `,
+      [now, organizationId],
     );
+
+    syncLegacyAppSettings = updated?.is_default_install === true;
+  } else {
+    const defaultOrgId = await getDefaultInstallOrganizationId(database).catch(
+      (error: unknown) => {
+        if (isMissingSchemaError(error)) {
+          return null;
+        }
+
+        throw error;
+      },
+    );
+
+    if (defaultOrgId) {
+      await database.query(
+        `
+          update public.organizations
+          set
+            logo_content_type = null,
+            logo_data = null,
+            logo_hash = null,
+            updated_at = $1
+          where id = $2 and logo_data is not null
+        `,
+        [now, defaultOrgId],
+      );
+    }
+  }
+
+  if (syncLegacyAppSettings) {
+    await database.query(
+      `
+        update public.app_settings
+        set
+          logo_content_type = null,
+          logo_data = null,
+          logo_hash = null,
+          updated_at = $1
+        where id and logo_data is not null
+      `,
+      [now],
+    );
+  }
+
+  invalidateSettingsCache(organizationId);
+}
+
+/** The stored logo for an organisation (or default install), or null when there is none. */
+export async function readBrandLogo(
+  database: DbExecutor = getDb(),
+  organizationId?: string,
+): Promise<BrandLogo | null> {
+  let row: LogoRow | null = null;
+
+  try {
+    if (organizationId) {
+      row = await queryOne<LogoRow>(
+        database,
+        `
+          select logo_content_type, logo_data, logo_hash
+          from public.organizations
+          where id = $1
+        `,
+        [organizationId],
+      );
+    } else {
+      const defaultOrgId = await getDefaultInstallOrganizationId(
+        database,
+      ).catch((error: unknown) => {
+        if (isMissingSchemaError(error)) {
+          return null;
+        }
+
+        throw error;
+      });
+
+      if (defaultOrgId) {
+        row = await queryOne<LogoRow>(
+          database,
+          `
+            select logo_content_type, logo_data, logo_hash
+            from public.organizations
+            where id = $1
+          `,
+          [defaultOrgId],
+        );
+      }
+
+      if (!row?.logo_data) {
+        row = await queryOne<LogoRow>(
+          database,
+          `
+            select logo_content_type, logo_data, logo_hash
+            from public.app_settings
+            where id
+          `,
+        );
+      }
+    }
   } catch (error) {
     if (isMissingSchemaError(error)) {
       return null;

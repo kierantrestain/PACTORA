@@ -1,7 +1,7 @@
 import { notFound, redirect } from "next/navigation";
 
 import { ReviewShell } from "@/components/envelopes/review-shell";
-import { getAuthSession } from "@/lib/auth/server";
+import { getTenantSession } from "@/lib/auth/tenant";
 import { getDb } from "@/lib/db/connection";
 import { getReviewEnvelopeDataForUser } from "@/lib/envelopes";
 
@@ -18,11 +18,16 @@ export default async function ReviewPage({ params }: ReviewPageProps) {
   let initialState: "error" | undefined;
 
   try {
-    const session = await getAuthSession();
+    const tenant = await getTenantSession();
     const database = getDb();
 
-    reviewRecord = session
-      ? await getReviewEnvelopeDataForUser(session.user.id, id, database)
+    reviewRecord = tenant
+      ? await getReviewEnvelopeDataForUser(
+          tenant.user.id,
+          id,
+          database,
+          tenant.organizationId,
+        )
       : null;
   } catch {
     initialState = "error";

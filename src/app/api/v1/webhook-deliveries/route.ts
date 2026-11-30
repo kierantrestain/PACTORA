@@ -33,7 +33,7 @@ export async function GET(request: Request) {
     request,
     "read",
     "api_webhook_deliveries_failure",
-    async () => {
+    async ({ actor }) => {
       const url = new URL(request.url);
       const query = querySchema.safeParse({
         cursor: url.searchParams.get("cursor") ?? undefined,
@@ -47,7 +47,11 @@ export async function GET(request: Request) {
         return apiError(400, "invalid_request", describeZodError(query.error));
       }
 
-      const page = await listApiWebhookDeliveries(query.data);
+      const page = await listApiWebhookDeliveries(
+        query.data,
+        undefined,
+        actor.organizationId,
+      );
 
       if (!page) {
         return apiError(

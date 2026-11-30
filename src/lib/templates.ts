@@ -23,6 +23,12 @@ import {
   describeChoiceFieldProblem,
   findChoiceFieldProblem,
 } from "./field-choices.ts";
+import {
+  DEFAULT_MIGRATED_ORGANIZATION_ID,
+  getDefaultInstallOrganizationId,
+  getPrimaryOrganizationIdForUser,
+} from "./organizations.ts";
+import { isMissingSchemaError } from "./settings.ts";
 import { fieldPlacementListSchema } from "./schemas/field.ts";
 import {
   saveTemplateSchema,
@@ -66,18 +72,49 @@ export class TemplateError extends Error {
 
 type TemplateOptions = {
   database?: DbPool;
+  organizationId?: string;
   storageService?: StorageService;
 };
+
+async function resolveTemplateOrgId(
+  userId: string,
+  organizationId: string | undefined,
+  database: DbExecutor,
+): Promise<string | undefined> {
+  if (organizationId !== undefined) {
+    return organizationId;
+  }
+
+  try {
+    return (
+      (await getPrimaryOrganizationIdForUser(userId, database)) ??
+      (await getDefaultInstallOrganizationId(database)) ??
+      undefined
+    );
+  } catch (error) {
+    if (
+      isMissingSchemaError(error) ||
+      (error instanceof Error &&
+        (error.message.startsWith("Unexpected SQL") ||
+          error.message.startsWith("Unexpected query")))
+    ) {
+      return undefined;
+    }
+
+    throw error;
+  }
+}
 
 /** Refuses another template for a user who already has the most allowed. */
 async function assertRoomForTemplate(
   userId: string,
+  organizationId: string | undefined,
   database: DbExecutor,
 ): Promise<void> {
   const existing = await queryOne<{ total: number }>(
     database,
-    `SELECT count(*)::int AS total FROM templates WHERE user_id = $1`,
-    [userId],
+    `SELECT count(*)::int AS total FROM templates WHERE user_id = $1${organizationId ? " AND organization_id = $2" : ""}`,
+    organizationId ? [userId, organizationId] : [userId],
   );
 
   if ((existing?.total ?? 0) >= MAX_TEMPLATES_PER_USER) {
@@ -194,28 +231,31 @@ function countFields(fields: unknown): number {
 async function getTemplateRow(
   userId: string,
   templateId: string,
+  organizationId: string | undefined,
   database: DbExecutor,
 ): Promise<TemplateRow | null> {
   return queryOne<TemplateRow>(
     database,
-    `SELECT ${TEMPLATE_COLUMNS} FROM templates WHERE id = $1 AND user_id = $2`,
-    [templateId, userId],
+    `SELECT ${TEMPLATE_COLUMNS} FROM templates WHERE id = $1 AND user_id = $2${organizationId ? " AND organization_id = $3" : ""}`,
+    organizationId ? [templateId, userId, organizationId] : [templateId, userId],
   );
 }
 
 export async function listTemplatesForUser(
   userId: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<TemplateListItem[]> {
+  const orgId = await resolveTemplateOrgId(userId, organizationId, database);
   const rows = await queryMany<TemplateRow>(
     database,
     `
       SELECT ${TEMPLATE_COLUMNS}
       FROM templates
-      WHERE user_id = $1
+      WHERE user_id = $1${orgId ? " AND organization_id = $2" : ""}
       ORDER BY created_at DESC, id ASC
     `,
-    [userId],
+    orgId ? [userId, orgId] : [userId],
   );
 
   return rows.map((row) => ({
@@ -367,13 +407,16 @@ export async function getTemplateForBulkSend(
   database: DbExecutor = getDb(),
   {
     checkDropdownReadability = true,
+    organizationId,
     storageService,
   }: {
     checkDropdownReadability?: boolean;
+    organizationId?: string;
     storageService?: StorageService;
   } = {},
 ): Promise<TemplateForBulkSend | null> {
-  const row = await getTemplateRow(userId, templateId, database);
+  const orgId = await resolveTemplateOrgId(userId, organizationId, database);
+  const row = await getTemplateRow(userId, templateId, orgId, database);
 
   if (!row) {
     return null;
@@ -420,9 +463,11 @@ export async function getUseTemplateDataForUser(
   userId: string,
   templateId: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<UseTemplateData | null> {
   const template = await getTemplateForBulkSend(userId, templateId, database, {
     checkDropdownReadability: false,
+    organizationId,
   });
 
   if (!template) {
@@ -450,12 +495,15 @@ export async function saveEnvelopeAsTemplate(
   input: unknown,
   {
     database = getDb(),
+    organizationId,
     storageService = createStorageService(),
   }: TemplateOptions = {},
 ): Promise<SavedTemplate> {
   const parsedInput = saveTemplateSchema.parse(input);
+  const orgId = await resolveTemplateOrgId(userId, organizationId, database);
   const envelope = await getPrepareEnvelopeDataForUser(userId, envelopeId, {
     database,
+    organizationId: orgId,
   });
 
   if (!envelope) {
@@ -527,13 +575,14 @@ export async function saveEnvelopeAsTemplate(
 
   // Before the document is copied, so a full account costs no upload. It is
   // counted again when the template is stored.
-  await assertRoomForTemplate(userId, database);
+  await assertRoomForTemplate(userId, orgId, database);
 
   let document: Awaited<ReturnType<typeof getDraftEnvelopeDocumentForUser>>;
 
   try {
     document = await getDraftEnvelopeDocumentForUser(userId, envelopeId, {
       database,
+      organizationId: orgId,
       storageService,
     });
   } catch (error) {
@@ -548,7 +597,11 @@ export async function saveEnvelopeAsTemplate(
   }
 
   const templateId = randomUUID();
-  const sourcePdfKey = buildTemplatePdfKey({ templateId, userId });
+  const sourcePdfKey = buildTemplatePdfKey({
+    organizationId: orgId,
+    templateId,
+    userId,
+  });
   const now = Math.floor(Date.now() / 1000);
 
   await storageService.putObject({
@@ -562,14 +615,17 @@ export async function saveEnvelopeAsTemplate(
       // Two saves at the same moment would both pass the count above. Here
       // the saves of one user take turns, and each counts what the one
       // before it stored.
+      const persistedOrgId = orgId ?? DEFAULT_MIGRATED_ORGANIZATION_ID;
+
       await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 13))", [
-        userId,
+        `${persistedOrgId}:${userId}`,
       ]);
-      await assertRoomForTemplate(userId, tx);
+      await assertRoomForTemplate(userId, orgId, tx);
       await tx.query(
         `
           INSERT INTO templates (
             id,
+            organization_id,
             user_id,
             name,
             source_pdf_key,
@@ -580,10 +636,11 @@ export async function saveEnvelopeAsTemplate(
             fields,
             created_at,
             updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10, $10)
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11, $11)
         `,
         [
           templateId,
+          persistedOrgId,
           userId,
           parsedInput.name,
           sourcePdfKey,
@@ -616,11 +673,13 @@ export async function createDraftFromTemplate(
   input: unknown,
   {
     database = getDb(),
+    organizationId,
     storageService = createStorageService(),
   }: TemplateOptions = {},
 ): Promise<DraftFromTemplate> {
   const parsedInput = useTemplateSchema.parse(input);
-  const template = await getTemplateRow(userId, templateId, database);
+  const orgId = await resolveTemplateOrgId(userId, organizationId, database);
+  const template = await getTemplateRow(userId, templateId, orgId, database);
 
   if (!template) {
     throw new TemplateError("Template not found.", 404);
@@ -668,7 +727,7 @@ export async function createDraftFromTemplate(
       },
       title: parsedInput.title,
     },
-    { database, storageService },
+    { database, organizationId: orgId, storageService },
   );
   const envelopeId = draft.envelope.id;
 
@@ -689,6 +748,7 @@ export async function createDraftFromTemplate(
         })),
       },
       database,
+      orgId,
     );
     const signerIdByOrder = new Map(
       saved.signers.map((signer) => [signer.signOrder, signer.id] as const),
@@ -709,12 +769,14 @@ export async function createDraftFromTemplate(
         })),
       },
       database,
+      orgId,
     );
   } catch (error) {
     // Half a draft is worse than none: the sender would find a document
     // with no fields on it and no sign of why.
     await deleteDraftEnvelope(userId, envelopeId, {
       database,
+      organizationId: orgId,
       storageService,
     }).catch(() => undefined);
 
@@ -734,17 +796,19 @@ export async function deleteTemplate(
   templateId: string,
   {
     database = getDb(),
+    organizationId,
     storageService = createStorageService(),
   }: TemplateOptions = {},
 ): Promise<void> {
+  const orgId = await resolveTemplateOrgId(userId, organizationId, database);
   const template = await queryOne<{ sourcePdfKey: string }>(
     database,
     `
       SELECT source_pdf_key AS "sourcePdfKey"
       FROM templates
-      WHERE id = $1 AND user_id = $2
+      WHERE id = $1 AND user_id = $2${orgId ? " AND organization_id = $3" : ""}
     `,
-    [templateId, userId],
+    orgId ? [templateId, userId, orgId] : [templateId, userId],
   );
 
   if (!template) {
@@ -770,8 +834,8 @@ export async function deleteTemplate(
     );
   }
 
-  await database.query(`DELETE FROM templates WHERE id = $1 AND user_id = $2`, [
-    templateId,
-    userId,
-  ]);
+  await database.query(
+    `DELETE FROM templates WHERE id = $1 AND user_id = $2${orgId ? " AND organization_id = $3" : ""}`,
+    orgId ? [templateId, userId, orgId] : [templateId, userId],
+  );
 }

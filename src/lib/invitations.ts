@@ -7,30 +7,39 @@ import {
   queryMany,
   queryOne,
   withTransaction,
+  type DbExecutor,
   type DbPool,
 } from "./db/connection.ts";
+import {
+  addOrganizationMember,
+  getDefaultInstallOrganizationId,
+  normalizeOrganizationRole,
+  type OrganizationRole,
+} from "./organizations.ts";
 import { emailSchema, nameSchema } from "./schemas/common.ts";
 import { createEmailService, type EmailService } from "./services/email.ts";
 import { withUserEmailLegalFooter } from "./services/email-legal-footer.ts";
 import { hashOpaqueToken, issueOpaqueToken } from "./services/opaque-tokens.ts";
 import { recordSystemAuditEvent } from "./services/system-audit.ts";
-import { readStoredSettings, resolveSettings } from "./settings.ts";
-import { buildBranding } from "./branding.ts";
+import {
+  getOrganizationBranding,
+  readOrganizationSettings,
+} from "./settings.ts";
+import { getEmailDomain } from "./signup-policy.ts";
 import { getEnv, type EnvSource } from "./utils/env.ts";
 import { escapeHtml } from "./utils/html.ts";
 
-// Invitations to join the workspace. An administrator invites an address;
-// the link in the invitation proves that the person who opens it reads that
-// mailbox, so the account it creates starts verified, whatever the sign-up
-// rule says. Only a hash of the link's token is stored.
-//
-// The administrator always gets the link back, so a workspace with no email
-// connected can still invite people: copy the link and send it yourself.
+// Tenant-scoped invitations to join a specific organisation. An organisation
+// owner or administrator invites an address; the link proves the person who
+// opens it controls that mailbox, so a newly created account starts verified.
+// An existing PACTORA user (including a member of another organisation) can
+// also accept an invitation to join this organisation as a second membership.
+// Only a SHA-256 hash of the link's token is stored.
 
 export const INVITATION_TTL_SECONDS = 7 * 24 * 60 * 60;
 const MAX_LISTED_INVITATIONS = 200;
 
-export type InvitationRole = "user" | "admin";
+export type InvitationRole = "user" | "member" | "admin" | "owner";
 export type InvitationStatus = "pending" | "accepted" | "expired" | "revoked";
 
 export type InvitationView = {
@@ -39,6 +48,7 @@ export type InvitationView = {
   expiresAt: number;
   id: string;
   invitedByName: string | null;
+  organizationId: string;
   role: InvitationRole;
   status: InvitationStatus;
 };
@@ -48,6 +58,7 @@ export type PublicInvitation = {
   email: string;
   expiresAt: number;
   inviterName: string | null;
+  organizationId: string;
   organizationName: string;
   role: InvitationRole;
   status: InvitationStatus;
@@ -79,15 +90,10 @@ type InvitationRow = {
   expires_at: number;
   id: string;
   invited_by_name: string | null;
+  organization_id: string;
   revoked_at: number | null;
   role: InvitationRole;
 };
-
-async function loadBranding(database: DbPool, env: EnvSource) {
-  return buildBranding(
-    resolveSettings(await readStoredSettings(database), env),
-  );
-}
 
 function nowSeconds(): number {
   return Math.floor(Date.now() / 1000);
@@ -112,22 +118,44 @@ function toView(row: InvitationRow): InvitationView {
     expiresAt: Number(row.expires_at),
     id: row.id,
     invitedByName: row.invited_by_name,
+    organizationId: row.organization_id,
     role: row.role,
     status: statusOf(row),
   };
 }
 
 const SELECT_INVITATION = `
-  select i.id, i.email, i.role, i.created_at, i.expires_at, i.accepted_at,
-    i.revoked_at, u.name as invited_by_name
+  select i.id, i.organization_id, i.email, i.role, i.created_at, i.expires_at,
+    i.accepted_at, i.revoked_at, u.name as invited_by_name
   from public.workspace_invitations i
   left join public."user" u on u.id = i.invited_by_user_id
 `;
 
 export const createInvitationSchema = z.object({
   email: emailSchema,
-  role: z.enum(["user", "admin"]).default("user"),
+  role: z.enum(["user", "member", "admin", "owner"]).default("member"),
 });
+
+async function resolveTargetOrgId(
+  organizationId: string | undefined,
+  database: DbExecutor,
+): Promise<string> {
+  if (organizationId) {
+    return organizationId;
+  }
+
+  const fallback = await getDefaultInstallOrganizationId(database);
+
+  if (!fallback) {
+    throw new InvitationError(
+      "No organisation found for this invitation.",
+      400,
+      "no_organization",
+    );
+  }
+
+  return fallback;
+}
 
 export function buildInvitationLink(
   token: string,
@@ -163,29 +191,36 @@ export function buildInvitationEmail(input: {
 
 export async function listInvitations(
   database: DbPool = getDb(),
+  organizationId?: string,
 ): Promise<InvitationView[]> {
+  const orgId = await resolveTargetOrgId(organizationId, database);
   const rows = await queryMany<InvitationRow>(
     database,
     `${SELECT_INVITATION}
-     where i.accepted_at is null and i.revoked_at is null
+     where i.organization_id = $1
+       and i.accepted_at is null
+       and i.revoked_at is null
      order by i.created_at desc
      limit ${String(MAX_LISTED_INVITATIONS)}`,
+    [orgId],
   );
 
   return rows.map(toView);
 }
 
 export async function createInvitation(
-  actor: { id: string; name: string },
+  actor: { id: string; name: string; role?: OrganizationRole },
   rawInput: unknown,
   {
     database = getDb(),
     emailService,
     env = process.env,
+    organizationId,
   }: {
     database?: DbPool;
     emailService?: EmailService;
     env?: EnvSource;
+    organizationId?: string;
   } = {},
 ): Promise<{
   emailError: string | null;
@@ -202,38 +237,85 @@ export async function createInvitation(
   }
 
   const email = parsed.data.email.toLowerCase();
+  const normalizedRole = normalizeOrganizationRole(parsed.data.role) ?? "member";
+
+  if (
+    normalizedRole === "owner" &&
+    actor.role !== undefined &&
+    actor.role !== "owner"
+  ) {
+    throw new InvitationError(
+      "Only an organisation owner can invite another owner.",
+      403,
+      "owner_required",
+    );
+  }
+
   const issued = issueOpaqueToken({ expiresInSeconds: INVITATION_TTL_SECONDS });
   const id = randomUUID();
+  const orgId = await resolveTargetOrgId(organizationId, database);
 
   const invitation = await withTransaction(async (tx) => {
-    const existing = await queryOne<{ id: string }>(
-      tx,
-      `select id from public."user" where lower(email) = $1`,
-      [email],
-    );
+    const orgSettings = await readOrganizationSettings(orgId, tx);
 
-    if (existing) {
+    if (!orgSettings) {
       throw new InvitationError(
-        "This person already has an account in this workspace.",
-        409,
-        "account_exists",
-        { email: "This address already has an account" },
+        "Organisation not found.",
+        404,
+        "organization_not_found",
       );
     }
 
-    // Inviting again replaces the open invitation, so only the newest link
-    // works.
+    // Optional organisation-level invitation domain restriction (never global).
+    if (orgSettings.invitationAllowedDomains.length > 0) {
+      const domain = getEmailDomain(email);
+
+      if (!domain || !orgSettings.invitationAllowedDomains.includes(domain)) {
+        throw new InvitationError(
+          `This organisation only allows invitations to ${orgSettings.invitationAllowedDomains.map((d) => `@${d}`).join(", ")}.`,
+          400,
+          "invitation_domain_not_allowed",
+          {
+            email: "This email domain is not allowed by this organisation's invitation policy",
+          },
+        );
+      }
+    }
+
+    const existingMember = await queryOne<{ user_id: string }>(
+      tx,
+      `select m.user_id
+         from public.organization_memberships m
+         join public."user" u on u.id = m.user_id
+        where m.organization_id = $1 and lower(u.email) = $2`,
+      [orgId, email],
+    );
+
+    if (existingMember) {
+      throw new InvitationError(
+        "This person already belongs to this organisation.",
+        409,
+        "account_exists",
+        { email: "This person is already a member of this organisation" },
+      );
+    }
+
+    // Inviting again replaces any previous open invitation for this org & email.
     await tx.query(
-      `update public.workspace_invitations set revoked_at = $2
-       where lower(email) = $1 and accepted_at is null and revoked_at is null`,
-      [email, issued.iat],
+      `update public.workspace_invitations set revoked_at = $3
+       where organization_id = $1
+         and lower(email) = $2
+         and accepted_at is null
+         and revoked_at is null`,
+      [orgId, email, issued.iat],
     );
     await tx.query(
       `insert into public.workspace_invitations
-        (id, email, role, token_hash, invited_by_user_id, created_at, expires_at)
-       values ($1, $2, $3, $4, $5, $6, $7)`,
+        (id, organization_id, email, role, token_hash, invited_by_user_id, created_at, expires_at)
+       values ($1, $2, $3, $4, $5, $6, $7, $8)`,
       [
         id,
+        orgId,
         email,
         parsed.data.role,
         issued.tokenHash,
@@ -256,7 +338,8 @@ export async function createInvitation(
     {
       actorUserId: actor.id,
       event: "invitation_created",
-      metadata: { email, role: parsed.data.role },
+      metadata: { email, role: normalizedRole },
+      organizationId: orgId,
     },
     database,
   ).catch((error: unknown) => {
@@ -268,7 +351,7 @@ export async function createInvitation(
   let emailError: string | null = null;
 
   try {
-    const branding = await loadBranding(database, env);
+    const branding = await getOrganizationBranding(orgId, env, database);
     const content = buildInvitationEmail({
       inviterName: actor.name,
       link,
@@ -277,7 +360,10 @@ export async function createInvitation(
     const withFooter = withUserEmailLegalFooter(content, branding, env);
 
     const introText = content.textBody.split("\n")[0]!;
-    const introHtml = content.htmlBody.slice(0, content.htmlBody.indexOf("</p>") + 4);
+    const introHtml = content.htmlBody.slice(
+      0,
+      content.htmlBody.indexOf("</p>") + 4,
+    );
 
     await (emailService ?? createEmailService({ env })).send(
       {
@@ -291,6 +377,7 @@ export async function createInvitation(
           },
         },
         htmlBody: withFooter.htmlBody,
+        organizationId: orgId,
         senderUserId: actor.id,
         subject: content.subject,
         template: "workspace_invitation",
@@ -315,11 +402,16 @@ export async function revokeInvitation(
   id: string,
   actorUserId: string,
   database: DbPool = getDb(),
+  organizationId?: string,
 ): Promise<void> {
+  const orgId = await resolveTargetOrgId(organizationId, database);
   const result = await database.query(
-    `update public.workspace_invitations set revoked_at = $2
-     where id = $1 and accepted_at is null and revoked_at is null`,
-    [id, nowSeconds()],
+    `update public.workspace_invitations set revoked_at = $3
+     where id = $1
+       and organization_id = $2
+       and accepted_at is null
+       and revoked_at is null`,
+    [id, orgId, nowSeconds()],
   );
 
   if (result.rowCount !== 1) {
@@ -335,6 +427,7 @@ export async function revokeInvitation(
       actorUserId,
       event: "invitation_revoked",
       metadata: { invitationId: id },
+      organizationId: orgId,
     },
     database,
   ).catch(() => undefined);
@@ -376,13 +469,18 @@ export async function readInvitation(
     `select id from public."user" where lower(email) = lower($1)`,
     [row.email],
   );
-  const branding = await loadBranding(database, env);
+  const branding = await getOrganizationBranding(
+    row.organization_id,
+    env,
+    database,
+  );
 
   return {
     accountExists: account !== null,
     email: row.email,
     expiresAt: Number(row.expires_at),
     inviterName: row.invited_by_name,
+    organizationId: row.organization_id,
     organizationName: branding.productName,
     role: row.role,
     status: statusOf(row),
@@ -401,9 +499,10 @@ type CreateAccount = (input: {
 }) => Promise<{ userId: string }>;
 
 /**
- * Accepts an invitation, either for the signed-in person (whose address must
- * be the invited one) or by creating their account. Locked on the
- * invitation's row, so one link makes one account.
+ * Accepts an invitation into ONLY the invitation's organisation, either for
+ * the signed-in person (whose address must match) or by creating a new account.
+ * Locked on the invitation's row, so one link makes one acceptance. Never
+ * grants platform-wide administration.
  */
 export async function acceptInvitation(
   token: string,
@@ -411,21 +510,28 @@ export async function acceptInvitation(
   {
     createAccount,
     database = getDb(),
+    sessionToken = null,
     sessionUser = null,
   }: {
     createAccount: CreateAccount;
     database?: DbPool;
+    sessionToken?: string | null;
     sessionUser?: { email: string; id: string } | null;
   },
-): Promise<{ email: string; mode: "existing" | "created"; userId: string }> {
+): Promise<{
+  email: string;
+  mode: "existing" | "created";
+  organizationId: string;
+  userId: string;
+}> {
   const created: { userId: string | null } = { userId: null };
 
   try {
-    return await withTransaction(async (tx) => {
+    const result = await withTransaction(async (tx) => {
       const row = await queryOne<TokenRow>(
         tx,
-        `select id, email, role, created_at, expires_at, accepted_at,
-           revoked_at, token_hash, null as invited_by_name
+        `select id, organization_id, email, role, created_at, expires_at,
+           accepted_at, revoked_at, token_hash, null as invited_by_name
          from public.workspace_invitations
          where token_hash = $1
          for update`,
@@ -455,6 +561,26 @@ export async function acceptInvitation(
       }
 
       const email = row.email.toLowerCase();
+      const orgSettings = await readOrganizationSettings(
+        row.organization_id,
+        tx,
+      );
+
+      if (
+        orgSettings &&
+        orgSettings.invitationAllowedDomains.length > 0
+      ) {
+        const domain = getEmailDomain(email);
+
+        if (!domain || !orgSettings.invitationAllowedDomains.includes(domain)) {
+          throw new InvitationError(
+            "This email domain is not allowed by the organisation's invitation policy.",
+            403,
+            "invitation_domain_not_allowed",
+          );
+        }
+      }
+
       let userId: string;
       let mode: "existing" | "created";
 
@@ -515,16 +641,28 @@ export async function acceptInvitation(
         mode = "created";
       }
 
-      // The link proves the address. An administrator invitation promotes;
-      // nothing here ever demotes.
+      const targetRole = normalizeOrganizationRole(row.role) ?? "member";
+
+      // The invitation link proves mailbox control. Never elevate user to
+      // platform administrator or global user.role = 'admin'.
       await tx.query(
         `update public."user"
          set "emailVerified" = true,
-             role = case when $2 = 'admin' then 'admin' else role end,
              "updatedAt" = now()
          where id = $1`,
-        [userId, row.role],
+        [userId],
       );
+
+      await addOrganizationMember(
+        {
+          organizationId: row.organization_id,
+          role: targetRole,
+          sessionToken,
+          userId,
+        },
+        tx,
+      );
+
       await tx.query(
         `update public.workspace_invitations
          set accepted_at = $2, accepted_user_id = $3
@@ -532,15 +670,29 @@ export async function acceptInvitation(
         [row.id, nowSeconds(), userId],
       );
 
-      return { email, mode, userId };
+      return { email, mode, organizationId: row.organization_id, userId };
     }, database);
+
+    await recordSystemAuditEvent(
+      {
+        actorEmail: result.email,
+        actorUserId: result.userId,
+        event: "invitation_accepted",
+        metadata: { mode: result.mode },
+        organizationId: result.organizationId,
+      },
+      database,
+    ).catch(() => undefined);
+
+    return result;
   } catch (error) {
     // Made on its own connection, so it survives the rollback.
     if (created.userId) {
       await database
-        .query(`delete from public."user" where id = $1 and role <> 'admin'`, [
-          created.userId,
-        ])
+        .query(
+          `delete from public."user" where id = $1 and is_platform_admin = false`,
+          [created.userId],
+        )
         .catch(() => undefined);
     }
 

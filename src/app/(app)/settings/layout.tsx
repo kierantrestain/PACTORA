@@ -1,21 +1,25 @@
 import type { ReactNode } from "react";
 
 import { SettingsFrame } from "@/components/settings/settings-frame";
-import { isAdminUser } from "@/lib/auth/admin";
-import { getAuthSession } from "@/lib/auth/server";
-import { getSettings } from "@/lib/settings";
+import { getTenantSession } from "@/lib/auth/tenant";
+import { getOrganizationSettings } from "@/lib/settings";
 
 export default async function SettingsLayout({
   children,
 }: Readonly<{ children: ReactNode }>) {
-  const session = await getAuthSession();
-  const [isAdmin, settings] = await Promise.all([
-    session ? isAdminUser(session.user.id) : false,
-    getSettings(),
-  ]);
+  const tenant = await getTenantSession();
+  const settings = tenant
+    ? await getOrganizationSettings(tenant.organizationId)
+    : null;
 
   return (
-    <SettingsFrame viewer={{ hosted: settings.hosted, isAdmin }}>
+    <SettingsFrame
+      viewer={{
+        hosted: settings?.hosted ?? false,
+        isAdmin: tenant?.isOrgAdmin ?? false,
+        isPlatformAdmin: tenant?.isPlatformAdmin ?? false,
+      }}
+    >
       {children}
     </SettingsFrame>
   );

@@ -12,7 +12,7 @@ export async function PATCH(request: Request, context: TeamRouteContext) {
   const { id } = await context.params;
 
   return handleTeamChange(request, "team_update_failure", async (actor, body) =>
-    updateTeam(actor, id, await body()),
+    updateTeam(actor, id, await body(), undefined, actor.organizationId),
   );
 }
 
@@ -21,6 +21,6 @@ export async function DELETE(request: Request, context: TeamRouteContext) {
   const { id } = await context.params;
 
   return handleTeamChange(request, "team_delete_failure", (actor) =>
-    deleteTeam(actor, id),
+    deleteTeam(actor, id, undefined, actor.organizationId),
   );
 }

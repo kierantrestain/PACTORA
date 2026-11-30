@@ -45,7 +45,12 @@ export async function POST(request: Request, context: Context) {
       }
 
       const readBack = async () => {
-        const envelope = await getApiEnvelope(api.actor.userId, id);
+        const envelope = await getApiEnvelope(
+          api.actor.userId,
+          id,
+          undefined,
+          api.actor.organizationId,
+        );
 
         return envelope
           ? { body: envelope, status: 200 }

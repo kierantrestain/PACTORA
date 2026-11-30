@@ -1,15 +1,26 @@
-# PACTORA 1.1 commercial handover
+# PACTORA 1.2 commercial handover
 
 A short guide for whoever sells, installs and supports PACTORA. Evidence for
-every claim here is in `BUILD_STATUS.md` (test results), `FEATURE_MATRIX.md`
-(capabilities and the test behind each) and `LICENSE_AUDIT.md`.
+every claim here is in `BUILD_STATUS.md` (test results), `v1.2-multi-tenant.md`
+(multi-tenant architecture and migration), `FEATURE_MATRIX.md` (capabilities
+and the test behind each) and `LICENSE_AUDIT.md`.
 
 ## 1. Product
 
-PACTORA is an electronic-signature and document platform that the customer
-owns and runs: a replacement for DocuSign or PandaDoc for organisations that
-want their agreements in their own infrastructure, with no per-seat or
-per-envelope charge.
+PACTORA is a multi-tenant electronic-signature and document platform available
+in two commercial deployment models:
+
+- **Hosted multi-tenant platform (`PACTORA_DEPLOYMENT_MODE=hosted`):**
+  Independent businesses register with any valid email address (Gmail, Outlook,
+  iCloud or corporate domains), verify their email, and receive their own
+  isolated organisation with independent branding, templates, documents,
+  agreements, email integrations, API keys, webhooks, retention/security
+  settings, and commercial licence entitlements — enforced by server-derived
+  active organisation sessions and PostgreSQL Row-Level Security.
+- **Dedicated self-hosted installation (`PACTORA_DEPLOYMENT_MODE=self-hosted`):**
+  A customer-owned perpetual-licence installation running in Docker or the
+  customer's own cloud infrastructure with independent database, storage, and
+  email settings and no mandatory dependency on the hosted PACTORA service.
 
 - Create documents in the Document Builder (editable blocks, pricing tables
   with taxes and discounts) or upload PDFs; save reusable templates with

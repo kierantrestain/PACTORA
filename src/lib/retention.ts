@@ -15,9 +15,11 @@ import {
   type StorageService,
 } from "./services/storage.ts";
 import { createEmailService, type EmailService } from "./services/email.ts";
+import { withUserEmailLegalFooter } from "./services/email-legal-footer.ts";
 import { recordSystemAuditEvent } from "./services/system-audit.ts";
-import { readStoredSettings } from "./settings.ts";
+import { getOrganizationBranding, readStoredSettings } from "./settings.ts";
 import { type EnvSource, isHostedMode, resolveAppUrl } from "./utils/env.ts";
+import { escapeHtml } from "./utils/html.ts";
 
 const DAY_IN_SECONDS = 24 * 60 * 60;
 export const STALE_DRAFT_RETENTION_DAYS = 30;
@@ -34,6 +36,7 @@ type AccountClosureRequestRow = {
 type EnvelopeArtifactRow = {
   evidenceKey: string | null;
   id: string;
+  organizationId: string;
   signedPdfKey: string | null;
   sourcePdfKey: string;
   status: "completed" | "declined" | "draft" | "sent" | "voided";
@@ -133,6 +136,7 @@ async function listStaleDraftEnvelopes(
     `
       SELECT
         id,
+        organization_id AS "organizationId",
         user_id AS "userId",
         status,
         source_pdf_key AS "sourcePdfKey",
@@ -157,6 +161,7 @@ async function listEnvelopeArtifactsForUser(
     `
       SELECT
         id,
+        organization_id AS "organizationId",
         user_id AS "userId",
         status,
         source_pdf_key AS "sourcePdfKey",
@@ -220,10 +225,14 @@ async function listFieldImagesForEnvelopeIds(
 }
 
 function thumbnailKeyOf(
-  envelope: Pick<EnvelopeArtifactRow, "id" | "sourcePdfKey" | "userId">,
+  envelope: Pick<
+    EnvelopeArtifactRow,
+    "id" | "organizationId" | "sourcePdfKey" | "userId"
+  >,
 ): string {
   return buildEnvelopeThumbnailKey({
     envelopeId: envelope.id,
+    organizationId: envelope.organizationId,
     sourcePdfKey: envelope.sourcePdfKey,
     userId: envelope.userId,
   });
@@ -237,7 +246,10 @@ function thumbnailKeyOf(
  * finds no row and removes its own picture.
  */
 async function deleteThumbnailStoredMeanwhile(
-  envelope: Pick<EnvelopeArtifactRow, "id" | "sourcePdfKey" | "userId">,
+  envelope: Pick<
+    EnvelopeArtifactRow,
+    "id" | "organizationId" | "sourcePdfKey" | "userId"
+  >,
   storageService: StorageService,
 ) {
   await storageService.deleteObject(thumbnailKeyOf(envelope)).catch((error) => {
@@ -251,7 +263,13 @@ async function deleteThumbnailStoredMeanwhile(
 function buildEnvelopeStorageKeys(
   envelope: Pick<
     EnvelopeArtifactRow,
-    "evidenceKey" | "id" | "signedPdfKey" | "sourcePdfKey" | "status" | "userId"
+    | "evidenceKey"
+    | "id"
+    | "organizationId"
+    | "signedPdfKey"
+    | "sourcePdfKey"
+    | "status"
+    | "userId"
   >,
   fieldImageKeys: readonly string[],
 ): string[] {
@@ -453,82 +471,100 @@ const FINISHED_ENVELOPE_STATUSES = ["completed", "declined", "voided"];
 const MAX_KEEPER_ATTEMPTS = 5;
 
 /**
- * On a self-hosted install the organization owns its signed records, so a
- * person leaving must not take them along. Finished envelopes move to an
- * administrator before the
- * account is deleted. Only an administrator may receive them: anyone else
- * would gain documents they were never party to. Each envelope is marked
- * as handed over, so that it moves on again if its keeper stops being an
- * administrator. Returns false when there is no administrator to keep
- * them, which leaves the account for the next run.
+ * On a self-hosted install (or multi-tenant organisation), each organisation
+ * owns its signed records, so a person leaving must not take them along.
+ * Finished envelopes move ONLY to an owner/admin in the SAME organisation —
+ * never across organisations. Returns false when any organisation holding
+ * finished envelopes for `userId` has no eligible keeper, which defers the
+ * account purge for the next run.
  */
 async function handOverFinishedEnvelopes(
   userId: string,
   now: number,
   database: DbExecutor,
 ): Promise<boolean> {
-  for (let attempt = 0; attempt < MAX_KEEPER_ATTEMPTS; attempt += 1) {
-    const finished = await queryOne<{ count: string }>(
-      database,
-      `
-        SELECT count(*)::text AS count
-        FROM envelopes
-        WHERE user_id = $1
-          AND (status = ANY($2::text[]) OR (part11 AND status <> 'draft'))
-      `,
-      [userId, FINISHED_ENVELOPE_STATUSES],
-    );
+  const orgRows = await queryMany<{ organizationId: string }>(
+    database,
+    `
+      SELECT DISTINCT organization_id AS "organizationId"
+      FROM envelopes
+      WHERE user_id = $1
+        AND (status = ANY($2::text[]) OR (part11 AND status <> 'draft'))
+      ORDER BY organization_id ASC
+    `,
+    [userId, FINISHED_ENVELOPE_STATUSES],
+  );
 
-    if (Number(finished?.count ?? 0) === 0) {
-      return true;
-    }
+  for (const { organizationId } of orgRows) {
+    let handedOver = false;
 
-    const keeperId = await findRecordKeeper(userId, database);
-
-    if (!keeperId) {
-      return false;
-    }
-
-    // The keeper was an administrator when chosen, but that role can be
-    // taken away at any moment. So the move looks at the keeper again while
-    // it holds their row: a removal already under way finishes first and is
-    // seen here, and one that starts now waits until the records have
-    // moved. Nothing moves to someone who is no longer an administrator.
-    // An envelope that was handed over before keeps the day it first was.
-    const moved = await database.query(
-      `
-        UPDATE envelopes e
-        SET user_id = k.id,
-            handed_over_at = COALESCE(e.handed_over_at, $4)
-        FROM (
-          SELECT u.id
-          FROM "user" u
-          WHERE u.id = $1
-            AND u.role = 'admin'
-            AND NOT EXISTS (
-              SELECT 1 FROM account_closure_requests c WHERE c.user_id = u.id
-            )
-          FOR SHARE OF u
-        ) k
-        WHERE e.user_id = $2
-          -- A Part 11 envelope still out for signature is a record too.
-          AND (e.status = ANY($3::text[]) OR (e.part11 AND e.status <> 'draft'))
-      `,
-      [keeperId, userId, FINISHED_ENVELOPE_STATUSES, now],
-    );
-
-    if ((moved.rowCount ?? 0) > 0) {
-      console.info(
-        `Moved finished envelopes from closed account ${userId} to ${keeperId}.`,
+    for (let attempt = 0; attempt < MAX_KEEPER_ATTEMPTS; attempt += 1) {
+      const remaining = await queryOne<{ count: string }>(
+        database,
+        `
+          SELECT count(*)::text AS count
+          FROM envelopes
+          WHERE user_id = $1
+            AND organization_id = $2
+            AND (status = ANY($3::text[]) OR (part11 AND status <> 'draft'))
+        `,
+        [userId, organizationId, FINISHED_ENVELOPE_STATUSES],
       );
 
-      return true;
+      if (Number(remaining?.count ?? 0) === 0) {
+        handedOver = true;
+        break;
+      }
+
+      const keeperId = await findRecordKeeper(userId, database, organizationId);
+
+      if (!keeperId) {
+        return false;
+      }
+
+      // Verify the keeper is STILL an active owner/admin of THIS exact
+      // organisation under a row lock so records never cross org boundaries
+      // or land on a demoted member.
+      const moved = await database.query(
+        `
+          UPDATE envelopes e
+          SET user_id = k.id,
+              handed_over_at = COALESCE(e.handed_over_at, $4)
+          FROM (
+            SELECT m.user_id AS id
+            FROM public.organization_memberships m
+            JOIN "user" u ON u.id = m.user_id
+            WHERE m.organization_id = $5
+              AND m.user_id = $1
+              AND m.role IN ('owner', 'admin')
+              AND NOT EXISTS (
+                SELECT 1 FROM account_closure_requests c WHERE c.user_id = u.id
+              )
+            FOR SHARE OF m
+          ) k
+          WHERE e.user_id = $2
+            AND e.organization_id = $5
+            -- A Part 11 envelope still out for signature is a record too.
+            AND (e.status = ANY($3::text[]) OR (e.part11 AND e.status <> 'draft'))
+        `,
+        [keeperId, userId, FINISHED_ENVELOPE_STATUSES, now, organizationId],
+      );
+
+      if ((moved.rowCount ?? 0) > 0) {
+        console.info(
+          `Moved finished envelopes from closed account ${userId} to ${keeperId} in organisation ${organizationId}.`,
+        );
+        handedOver = true;
+        break;
+      }
     }
 
-    // The keeper stopped being one in between. Look for another.
+    if (!handedOver) {
+      return false;
+    }
   }
 
-  return false;
+  return true;
 }
 
 export class AccountPurgeDeferredError extends Error {
@@ -603,7 +639,10 @@ async function deleteAccountRows(
     envelopes.map((envelope) => envelope.id),
     database,
   );
-  const storageKeys = new Map<string, string>();
+  const storageKeys = new Map<
+    string,
+    { envelopeId: string; organizationId: string | null }
+  >();
 
   for (const envelope of envelopes) {
     for (const key of buildEnvelopeStorageKeys(
@@ -611,22 +650,34 @@ async function deleteAccountRows(
       fieldImagesByEnvelopeId.get(envelope.id) ?? [],
     )) {
       if (!storageKeys.has(key)) {
-        storageKeys.set(key, envelope.id);
+        storageKeys.set(key, {
+          envelopeId: envelope.id,
+          organizationId: envelope.organizationId,
+        });
       }
     }
   }
 
   // Templates go with the account: their rows with the user's row below,
   // their documents here.
-  const templates = await queryMany<{ id: string; sourcePdfKey: string }>(
+  const templates = await queryMany<{
+    id: string;
+    organizationId: string;
+    sourcePdfKey: string;
+  }>(
     database,
-    `SELECT id, source_pdf_key AS "sourcePdfKey" FROM templates WHERE user_id = $1`,
+    `SELECT id, organization_id AS "organizationId", source_pdf_key AS "sourcePdfKey"
+     FROM templates
+     WHERE user_id = $1`,
     [userId],
   );
 
   for (const template of templates) {
     if (!storageKeys.has(template.sourcePdfKey)) {
-      storageKeys.set(template.sourcePdfKey, `template:${template.id}`);
+      storageKeys.set(template.sourcePdfKey, {
+        envelopeId: `template:${template.id}`,
+        organizationId: template.organizationId,
+      });
     }
   }
 
@@ -666,8 +717,9 @@ async function deleteAccountRows(
   );
 
   await queuePendingFileDeletions(
-    [...storageKeys.entries()].map(([storageKey, envelopeId]) => ({
-      envelopeId,
+    [...storageKeys.entries()].map(([storageKey, entry]) => ({
+      envelopeId: entry.envelopeId,
+      organizationId: entry.organizationId,
       storageKey,
     })),
     now,
@@ -780,7 +832,13 @@ async function deleteStaleDraftRow(
     return false;
   }
 
-  await queueFileDeletions(envelope.id, keys, now, tx);
+  await queueFileDeletions(
+    envelope.id,
+    keys,
+    now,
+    tx,
+    envelope.organizationId,
+  );
   await tx.query(
     `
       DELETE FROM envelopes
@@ -875,7 +933,13 @@ async function deleteFinishedEnvelopeRow(
     }
   }
 
-  await queueFileDeletions(envelope.id, keys, now, tx);
+  await queueFileDeletions(
+    envelope.id,
+    keys,
+    now,
+    tx,
+    envelope.organizationId,
+  );
   await tx.query(`DELETE FROM envelopes WHERE id = $1`, [envelope.id]);
 
   return true;
@@ -892,19 +956,21 @@ async function hasScheduledDeletionsTable(
 }
 
 /**
- * Finished envelopes there is something to do with now: not yet warned and
- * inside the warning window, or warned long enough ago and past the period.
- * Envelopes waiting out their notice are left out, so they cannot fill the
- * batch and hold back the ones behind them.
+ * Finished envelopes in a single organisation there is something to do with
+ * now: not yet warned and inside the warning window, or warned long enough
+ * ago and past the period. Envelopes waiting out their notice are left out,
+ * so they cannot fill the batch and hold back the ones behind them.
  */
 async function listFinishedEnvelopesToHandle(
   {
     deleteBefore,
+    organizationId,
     scheduledDeletionsExist,
     warnBefore,
     warnedBefore,
   }: {
     deleteBefore: number;
+    organizationId: string;
     scheduledDeletionsExist: boolean;
     warnBefore: number;
     warnedBefore: number;
@@ -926,6 +992,7 @@ async function listFinishedEnvelopesToHandle(
     `
       SELECT
         e.id,
+        e.organization_id AS "organizationId",
         e.user_id AS "userId",
         e.status,
         e.title,
@@ -939,7 +1006,8 @@ async function listFinishedEnvelopesToHandle(
         u.name AS "ownerName"
       FROM envelopes e
       JOIN "user" u ON u.id = e.user_id
-      WHERE e.status IN ('completed', 'declined', 'voided')
+      WHERE e.organization_id = $4
+        AND e.status IN ('completed', 'declined', 'voided')
         -- Part 11 records are kept for as long as the rules that apply to
         -- them say, never by this timer.
         AND NOT e.part11
@@ -957,7 +1025,7 @@ async function listFinishedEnvelopesToHandle(
       ORDER BY "finishedAt" ASC, e.id ASC
       LIMIT 500
     `,
-    [warnBefore, deleteBefore, warnedBefore],
+    [warnBefore, deleteBefore, warnedBefore, organizationId],
   );
 }
 
@@ -971,45 +1039,70 @@ async function warnBeforeRetentionDeletion(
   now: number,
   database: DbExecutor,
   emailService: EmailService,
+  env: EnvSource,
 ) {
-  const appUrl = resolveAppUrl();
+  const appUrl = resolveAppUrl(env);
   const link = appUrl ? `${appUrl}/envelopes/${envelope.id}` : null;
+  const branding = await getOrganizationBranding(
+    envelope.organizationId,
+    env,
+    database,
+  );
+  const baseTextBody = [
+    `Hello ${envelope.ownerName},`,
+    "",
+    `Your organization (${branding.productName}) keeps finished documents for a set time. "${envelope.title}" and its audit trail will be deleted on or after ${formatDay(deleteOn)}.`,
+    "",
+    "Download the signed PDF and the certificate now if you need to keep them.",
+    ...(link ? ["", link] : []),
+  ].join("\n");
+  const baseHtmlBody = [
+    `<p>Hello ${escapeHtml(envelope.ownerName)},</p>`,
+    `<p>Your organization (${escapeHtml(branding.productName)}) keeps finished documents for a set time. &ldquo;${escapeHtml(envelope.title)}&rdquo; and its audit trail will be deleted on or after ${escapeHtml(formatDay(deleteOn))}.</p>`,
+    "<p>Download the signed PDF and the certificate now if you need to keep them.</p>",
+    link ? `<p><a href="${escapeHtml(link)}">Open the envelope</a></p>` : "",
+  ].join("");
+  const withFooter = withUserEmailLegalFooter(
+    { htmlBody: baseHtmlBody, textBody: baseTextBody },
+    branding,
+    env,
+  );
 
   await emailService.send(
     {
+      envelopeId: envelope.id,
+      htmlBody: withFooter.htmlBody,
+      organizationId: envelope.organizationId,
       subject: `"${envelope.title}" will be deleted on ${formatDay(deleteOn)}`,
       template: "retention_notice",
-      textBody: [
-        `Hello ${envelope.ownerName},`,
-        "",
-        `Your organization keeps finished documents for a set time. "${envelope.title}" and its audit trail will be deleted on or after ${formatDay(deleteOn)}.`,
-        "",
-        "Download the signed PDF and the certificate now if you need to keep them.",
-        ...(link ? ["", link] : []),
-      ].join("\n"),
+      textBody: withFooter.textBody,
       to: envelope.ownerEmail,
     },
     { idempotencyKey: `retention-notice/${envelope.id}` },
   );
 
   await database.query(
-    `UPDATE envelopes SET retention_warned_at = $1 WHERE id = $2`,
-    [now, envelope.id],
+    `UPDATE envelopes
+     SET retention_warned_at = $1
+     WHERE id = $2 AND organization_id = $3`,
+    [now, envelope.id, envelope.organizationId],
   );
 }
 
 /**
- * Applies the install's retention period to finished envelopes: a warning to
- * the sender first, deletion once the period has passed and the warning is
- * at least RETENTION_MIN_NOTICE_DAYS old.
+ * Applies one organisation's retention period strictly to that organisation's
+ * finished envelopes: a warning to the sender first, deletion once the period
+ * has passed and the warning is at least RETENTION_MIN_NOTICE_DAYS old.
  */
 async function applyRetentionPeriod(
+  organizationId: string,
   retentionDays: number,
   now: number,
   database: DbExecutor,
   storageService: StorageService,
   emailService: () => EmailService,
   summary: RetentionSweepSummary,
+  env: EnvSource,
 ) {
   const warnBefore =
     now - (retentionDays - RETENTION_WARNING_DAYS) * DAY_IN_SECONDS;
@@ -1019,6 +1112,7 @@ async function applyRetentionPeriod(
   const candidates = await listFinishedEnvelopesToHandle(
     {
       deleteBefore: now - retentionDays * DAY_IN_SECONDS,
+      organizationId,
       scheduledDeletionsExist,
       warnBefore,
       warnedBefore: now - RETENTION_MIN_NOTICE_DAYS * DAY_IN_SECONDS,
@@ -1041,6 +1135,7 @@ async function applyRetentionPeriod(
           now,
           database,
           emailService(),
+          env,
         );
         summary.finishedEnvelopeWarningsSent += 1;
         continue;
@@ -1112,6 +1207,7 @@ async function listEnvelopeArtifacts(
     `
       SELECT
         id,
+        organization_id AS "organizationId",
         user_id AS "userId",
         status,
         source_pdf_key AS "sourcePdfKey",
@@ -1155,7 +1251,11 @@ export async function listEnvelopeStorageKeys(
 const PENDING_FILE_DELETIONS_PER_SWEEP = 500;
 
 async function queuePendingFileDeletions(
-  entries: readonly { envelopeId: string; storageKey: string }[],
+  entries: readonly {
+    envelopeId: string;
+    organizationId?: string | null;
+    storageKey: string;
+  }[],
   now: number,
   database: DbExecutor,
 ): Promise<void> {
@@ -1165,14 +1265,15 @@ async function queuePendingFileDeletions(
 
   await database.query(
     `
-      INSERT INTO pending_file_deletions (storage_key, envelope_id, queued_at)
-      SELECT storage_key, envelope_id, $3
-      FROM unnest($1::text[], $2::text[]) AS pending(storage_key, envelope_id)
+      INSERT INTO pending_file_deletions (storage_key, envelope_id, organization_id, queued_at)
+      SELECT storage_key, envelope_id, organization_id, $4
+      FROM unnest($1::text[], $2::text[], $3::text[]) AS pending(storage_key, envelope_id, organization_id)
       ON CONFLICT (storage_key) DO NOTHING
     `,
     [
       entries.map((entry) => entry.storageKey),
       entries.map((entry) => entry.envelopeId),
+      entries.map((entry) => entry.organizationId ?? null),
       now,
     ],
   );
@@ -1188,6 +1289,7 @@ export async function queueFileDeletions(
   keys: readonly string[],
   now: number,
   database: DbExecutor,
+  organizationId?: string | null,
 ): Promise<void> {
   if (keys.length === 0) {
     return;
@@ -1195,11 +1297,11 @@ export async function queueFileDeletions(
 
   await database.query(
     `
-      INSERT INTO pending_file_deletions (storage_key, envelope_id, queued_at)
-      SELECT key, $2, $3 FROM unnest($1::text[]) AS key
+      INSERT INTO pending_file_deletions (storage_key, envelope_id, organization_id, queued_at)
+      SELECT key, $2, $3, $4 FROM unnest($1::text[]) AS key
       ON CONFLICT (storage_key) DO NOTHING
     `,
-    [keys, envelopeId, now],
+    [keys, envelopeId, organizationId ?? null, now],
   );
 }
 
@@ -1348,11 +1450,13 @@ export async function deleteEnvelopesAndFiles(
 export async function runRetentionSweep({
   database = getDb(),
   emailService,
+  env = process.env,
   now = getCurrentUnixTimestamp(),
   storageService = createStorageService(),
 }: {
   database?: DbExecutor;
   emailService?: EmailService;
+  env?: EnvSource;
   now?: number;
   storageService?: StorageService;
 } = {}): Promise<RetentionSweepSummary> {
@@ -1424,6 +1528,7 @@ export async function runRetentionSweep({
         now,
         database,
         storageService,
+        env,
       );
 
       if (result.purged) {
@@ -1442,18 +1547,57 @@ export async function runRetentionSweep({
     }
   }
 
-  const retentionDays = (await readStoredSettings(database))?.retentionDays;
+  // Evaluate retention independently for each organisation using its own
+  // `retention_days` and `part11_mode` so one organisation's retention policy
+  // never touches another organisation's envelopes.
+  const organizations = await queryMany<{
+    id: string;
+    isDefaultInstall: boolean;
+    part11Mode: boolean;
+    retentionDays: number | null;
+  }>(
+    database,
+    `
+      SELECT
+        id,
+        is_default_install AS "isDefaultInstall",
+        part11_mode AS "part11Mode",
+        retention_days AS "retentionDays"
+      FROM public.organizations
+      ORDER BY id ASC
+    `,
+  );
+  const legacyDefaultSettings = organizations.some(
+    (org) => org.isDefaultInstall && org.retentionDays === null,
+  )
+    ? await readStoredSettings(database)
+    : null;
+  let service = emailService;
 
-  if (retentionDays) {
-    let service = emailService;
+  for (const org of organizations) {
+    if (org.part11Mode) {
+      continue;
+    }
+
+    const effectiveRetentionDays =
+      org.retentionDays ??
+      (org.isDefaultInstall && !legacyDefaultSettings?.part11Mode
+        ? (legacyDefaultSettings?.retentionDays ?? null)
+        : null);
+
+    if (!effectiveRetentionDays) {
+      continue;
+    }
 
     await applyRetentionPeriod(
-      retentionDays,
+      org.id,
+      effectiveRetentionDays,
       now,
       database,
       storageService,
-      () => (service ??= createEmailService()),
+      () => (service ??= createEmailService({ env })),
       summary,
+      env,
     );
   }
 

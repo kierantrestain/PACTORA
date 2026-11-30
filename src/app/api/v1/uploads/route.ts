@@ -25,6 +25,9 @@ export async function POST(request: Request) {
       return limited;
     }
 
-    return apiJson(await issueApiUpload(context.actor.userId), { status: 201 });
+    return apiJson(
+      await issueApiUpload(context.actor.userId, context.actor.organizationId),
+      { status: 201 },
+    );
   });
 }

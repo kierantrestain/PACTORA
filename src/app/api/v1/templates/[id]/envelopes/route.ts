@@ -78,7 +78,12 @@ export async function POST(request: Request, context: Context) {
       }
 
       const readBack = async (envelopeId: string) => {
-        const envelope = await getApiEnvelope(api.actor.userId, envelopeId);
+        const envelope = await getApiEnvelope(
+          api.actor.userId,
+          envelopeId,
+          undefined,
+          api.actor.organizationId,
+        );
 
         return envelope
           ? { body: envelope, status: 201 }
@@ -95,16 +100,23 @@ export async function POST(request: Request, context: Context) {
         `POST /api/v1/templates/${id}/envelopes`,
         text,
         async (remember) => {
-          const draft = await createDraftFromTemplate(api.actor.userId, id, {
-            signers: body.data.signers,
-            title: body.data.title,
-          });
+          const draft = await createDraftFromTemplate(
+            api.actor.userId,
+            id,
+            {
+              signers: body.data.signers,
+              title: body.data.title,
+            },
+            { organizationId: api.actor.organizationId },
+          );
 
           try {
             await markEnvelopeAsApiMade(
               draft.envelopeId,
               api.actor.apiKeyId,
               body.data.metadata ?? null,
+              undefined,
+              api.actor.organizationId,
             );
 
             if (body.data.send) {
@@ -115,9 +127,9 @@ export async function POST(request: Request, context: Context) {
               );
             }
           } catch (error) {
-            await deleteDraftEnvelope(api.actor.userId, draft.envelopeId).catch(
-              () => undefined,
-            );
+            await deleteDraftEnvelope(api.actor.userId, draft.envelopeId, {
+              organizationId: api.actor.organizationId,
+            }).catch(() => undefined);
             throw error;
           }
 

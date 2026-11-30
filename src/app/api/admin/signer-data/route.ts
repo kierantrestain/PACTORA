@@ -31,8 +31,8 @@ async function guard(request: Request, action: "erase" | "export") {
   });
 
   return rateLimitResponse
-    ? { response: rateLimitResponse }
-    : { response: null };
+    ? { response: rateLimitResponse, session: null }
+    : { response: null, session: sessionResult };
 }
 
 function errorResponse(error: unknown, request: Request) {
@@ -57,15 +57,17 @@ function errorResponse(error: unknown, request: Request) {
 
 /** GET ?email=...: a JSON file of everything stored about that signer. */
 export async function GET(request: Request) {
-  const { response } = await guard(request, "export");
+  const { response, session } = await guard(request, "export");
 
-  if (response) {
-    return response;
+  if (response || !session) {
+    return response!;
   }
 
   try {
     const data = await exportSignerData(
       new URL(request.url).searchParams.get("email"),
+      undefined,
+      session.organizationId,
     );
 
     return new Response(JSON.stringify(data, null, 2), {
@@ -82,10 +84,10 @@ export async function GET(request: Request) {
 
 /** DELETE {email, confirmation}: erases that signer's records. */
 export async function DELETE(request: Request) {
-  const { response } = await guard(request, "erase");
+  const { response, session } = await guard(request, "erase");
 
-  if (response) {
-    return response;
+  if (response || !session) {
+    return response!;
   }
 
   const body = (await request.json().catch(() => null)) as {
@@ -95,7 +97,12 @@ export async function DELETE(request: Request) {
 
   try {
     return NextResponse.json(
-      await eraseSignerData(body?.email, body?.confirmation),
+      await eraseSignerData(
+        body?.email,
+        body?.confirmation,
+        undefined,
+        session.organizationId,
+      ),
     );
   } catch (error) {
     return errorResponse(error, request);

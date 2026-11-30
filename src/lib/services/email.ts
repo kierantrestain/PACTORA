@@ -5,11 +5,12 @@ import path from "node:path";
 import { Resend } from "resend";
 
 import { deliver } from "../email/engine.ts";
-import { getSettings } from "../settings.ts";
+import { getOrganizationSettings, getSettings } from "../settings.ts";
 import { type EmailTemplateKind } from "../types/domain.ts";
 import {
   getEnv,
   isLocalDeployment,
+  isMultiTenantHosted,
   readEnv,
   type EnvSource,
 } from "../utils/env.ts";
@@ -68,6 +69,8 @@ export type TransactionalEmailMessage = {
   accountId?: string;
   /** The envelope this message is about: its sender's account sends it. */
   envelopeId?: string;
+  /** Organisation scope for tenant-isolated routing, templates and delivery logs. */
+  organizationId?: string | null;
   /** Whose sending account to use when there is no envelope. */
   senderUserId?: string;
   /** Not allowed in sendBatch: Resend's batch endpoint takes none. */
@@ -342,11 +345,14 @@ function createCaptureEmailService(
   };
 }
 
-/** The addresses this install sends from, as configured right now. */
+/** The addresses this install (or organisation) sends from, as configured right now. */
 export async function resolveEmailAddresses(
   env: EnvSource = process.env,
+  organizationId?: string | null,
 ): Promise<EmailAddresses> {
-  const settings = await getSettings(env);
+  const settings = organizationId
+    ? await getOrganizationSettings(organizationId, env)
+    : await getSettings(env);
 
   return resolveEmailDriver(env) === "capture" &&
     isCaptureEmailDriverAllowed(env)
@@ -386,14 +392,20 @@ export function canSendEmail(env: EnvSource = process.env): boolean {
 }
 
 /**
- * canSendEmail, and also a default organisation mailbox connected in
- * Settings, which carries platform mail when the operator set none.
+ * canSendEmail, and also (in single-tenant self-hosted mode only) a default
+ * organisation mailbox connected in Settings, which carries platform mail
+ * when the operator set none. In multi-tenant hosted mode platform mail
+ * never falls back to a customer organisation's mailbox.
  */
 export async function canSendPlatformEmail(
   env: EnvSource = process.env,
 ): Promise<boolean> {
   if (canSendEmail(env)) {
     return true;
+  }
+
+  if (isMultiTenantHosted(env)) {
+    return false;
   }
 
   try {
@@ -440,9 +452,14 @@ function createRoutedEmailService(env: EnvSource): EmailService {
 
   const engineOptions = {
     env,
-    resolveAddresses: () => resolveEmailAddresses(env),
-    resolveOrganizationName: async () =>
-      (await getSettings(env)).organizationName,
+    resolveAddresses: (organizationId?: string | null) =>
+      resolveEmailAddresses(env, organizationId),
+    resolveOrganizationName: async (organizationId?: string | null) =>
+      organizationId
+        ? (await getOrganizationSettings(organizationId, env)).organizationName
+        : isMultiTenantHosted(env)
+          ? null
+          : (await getSettings(env)).organizationName,
   };
 
   return {

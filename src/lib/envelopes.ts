@@ -70,7 +70,18 @@ import {
   parseSignatureMeaning,
   signatureMeaningLabel,
 } from "./part11.ts";
-import { getBranding, readStoredSettings } from "./settings.ts";
+import {
+  DEFAULT_MIGRATED_ORGANIZATION_ID,
+  getDefaultInstallOrganizationId,
+  getPrimaryOrganizationIdForUser,
+} from "./organizations.ts";
+import {
+  getBranding,
+  getOrganizationBranding,
+  isMissingSchemaError,
+  readOrganizationSettings,
+  readStoredSettings,
+} from "./settings.ts";
 import { type RecipientRole, type SignatureMeaning } from "./types/domain.ts";
 import { importPdfDocument } from "./services/document-import.ts";
 import {
@@ -148,6 +159,7 @@ import { releaseSentWebhook } from "./webhooks/outbox.ts";
 
 type CreateDraftEnvelopeOptions = {
   database?: DbPool;
+  organizationId?: string;
   storageService?: StorageService;
 };
 
@@ -203,6 +215,7 @@ type CorrectSentEnvelopeSignerOptions = {
   database?: DbPool;
   emailService?: EmailService;
   nowUnixTimestamp?: number;
+  organizationId?: string;
 };
 
 type ExpectedRecipient = { email: string; name: string };
@@ -219,6 +232,7 @@ type SendDraftEnvelopeOptions = {
     copyRecipients: readonly ExpectedRecipient[];
     signers: readonly ExpectedRecipient[];
   };
+  organizationId?: string;
 };
 
 export const draftRecipientsChangedMessage =
@@ -227,6 +241,7 @@ export const draftRecipientsChangedMessage =
 type VoidEnvelopeOptions = {
   database?: DbPool;
   emailService?: EmailService;
+  organizationId?: string;
   storageService?: StorageService;
 };
 
@@ -661,11 +676,90 @@ const timelineDateFormatter = new Intl.DateTimeFormat("en-US", {
   timeZone: "UTC",
 });
 
+async function resolveEnvelopeOrganizationId(
+  userId: string,
+  organizationId: string | undefined,
+  database: DbExecutor,
+): Promise<string | undefined> {
+  if (organizationId !== undefined) {
+    return organizationId;
+  }
+
+  try {
+    return (
+      (await getPrimaryOrganizationIdForUser(userId, database)) ??
+      (await getDefaultInstallOrganizationId(database)) ??
+      undefined
+    );
+  } catch (error) {
+    if (
+      isMissingSchemaError(error) ||
+      (error instanceof Error && error.message.startsWith("Unexpected SQL"))
+    ) {
+      return undefined;
+    }
+
+    throw error;
+  }
+}
+
+async function readEnvelopePart11Mode(
+  organizationId: string | undefined,
+  database: DbExecutor,
+): Promise<boolean> {
+  if (organizationId) {
+    try {
+      const orgSettings = await readOrganizationSettings(
+        organizationId,
+        database,
+      );
+
+      if (orgSettings) {
+        return orgSettings.part11Mode;
+      }
+    } catch (error) {
+      if (!isMissingSchemaError(error)) {
+        throw error;
+      }
+    }
+  }
+
+  return (await readStoredSettings(database))?.part11Mode ?? false;
+}
+
+async function loadEnvelopeBranding(
+  organizationId: string | undefined,
+): Promise<Branding> {
+  if (organizationId) {
+    return getOrganizationBranding(organizationId);
+  }
+
+  return getBranding();
+}
+
+async function hasOrgEmbedOrigins(
+  organizationId: string | undefined,
+  database: DbExecutor,
+): Promise<boolean> {
+  if (organizationId) {
+    const row = await queryOne<{ any: boolean }>(
+      database,
+      `SELECT EXISTS (SELECT 1 FROM embed_allowed_origins WHERE organization_id = $1) AS any`,
+      [organizationId],
+    );
+
+    return row?.any ?? false;
+  }
+
+  return hasEmbedOrigins(database);
+}
+
 export async function createDraftEnvelope(
   userId: string,
   input: CreateDraftEnvelopeInput,
   {
     database = getDb(),
+    organizationId,
     storageService = createStorageService(),
   }: CreateDraftEnvelopeOptions = {},
 ): Promise<DraftEnvelopeResult> {
@@ -674,10 +768,17 @@ export async function createDraftEnvelope(
     contentType: input.sourcePdf.contentType,
     filename: input.sourcePdf.filename,
   });
+  const orgId = await resolveEnvelopeOrganizationId(
+    userId,
+    organizationId,
+    database,
+  );
+  const persistedOrgId = orgId ?? DEFAULT_MIGRATED_ORGANIZATION_ID;
   const envelopeId = randomUUID();
   const now = Math.floor(Date.now() / 1000);
   const sourcePdfKey = buildEnvelopeOriginalPdfKey({
     envelopeId,
+    organizationId: orgId,
     userId,
   });
 
@@ -737,9 +838,10 @@ export async function createDraftEnvelope(
             declined_at,
             voided_at,
             created_at,
-            updated_at
+            updated_at,
+            organization_id
           ) VALUES (
-            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17
+            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18
           )
         `,
         [
@@ -760,6 +862,7 @@ export async function createDraftEnvelope(
           envelope.voidedAt,
           envelope.createdAt,
           envelope.updatedAt,
+          persistedOrgId,
         ],
       );
 
@@ -810,6 +913,7 @@ export async function createDraftEnvelope(
 type CopyEnvelopeToDraftOptions = {
   actorEmail?: string | null;
   database?: DbPool;
+  organizationId?: string;
   storageService?: StorageService;
 };
 
@@ -826,14 +930,22 @@ export async function copyEnvelopeToDraft(
   {
     actorEmail = null,
     database = getDb(),
+    organizationId,
     storageService = createStorageService(),
   }: CopyEnvelopeToDraftOptions = {},
 ): Promise<CopyEnvelopeToDraftResult> {
   const sourceEnvelopeId = idSchema.parse(envelopeId);
+  const orgId = await resolveEnvelopeOrganizationId(
+    userId,
+    organizationId,
+    database,
+  );
+  const persistedOrgId = orgId ?? DEFAULT_MIGRATED_ORGANIZATION_ID;
   const envelope = await getEnvelopeByIdForUser(
     userId,
     sourceEnvelopeId,
     database,
+    { organizationId: orgId },
   );
 
   if (!envelope) {
@@ -863,6 +975,7 @@ export async function copyEnvelopeToDraft(
   const now = Math.floor(Date.now() / 1000);
   const sourcePdfKey = buildEnvelopeOriginalPdfKey({
     envelopeId: newEnvelopeId,
+    organizationId: orgId,
     userId,
   });
 
@@ -885,7 +998,7 @@ export async function copyEnvelopeToDraft(
         userId,
         sourceEnvelopeId,
         tx,
-        { lock: true },
+        { lock: true, organizationId: orgId },
       );
 
       if (!source) {
@@ -963,9 +1076,10 @@ export async function copyEnvelopeToDraft(
             declined_at,
             voided_at,
             created_at,
-            updated_at
+            updated_at,
+            organization_id
           ) VALUES (
-            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17
+            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18
           )
         `,
         [
@@ -986,6 +1100,7 @@ export async function copyEnvelopeToDraft(
           copied.voidedAt,
           copied.createdAt,
           copied.updatedAt,
+          persistedOrgId,
         ],
       );
 
@@ -1238,7 +1353,10 @@ async function getEnvelopeByIdForUser(
   userId: string,
   envelopeId: string,
   database: DbExecutor,
-  { lock = false }: { lock?: boolean } = {},
+  {
+    lock = false,
+    organizationId,
+  }: { lock?: boolean; organizationId?: string } = {},
 ): Promise<EnvelopeRecord | null> {
   const row = await queryOne<EnvelopeRow>(
     database,
@@ -1267,10 +1385,10 @@ async function getEnvelopeByIdForUser(
         created_at AS "createdAt",
         updated_at AS "updatedAt"
       FROM envelopes
-      WHERE id = $1 AND user_id = $2
+      WHERE id = $1 AND user_id = $2${organizationId ? " AND organization_id = $3" : ""}
       ${lock ? "FOR NO KEY UPDATE" : ""}
     `,
-    [envelopeId, userId],
+    organizationId ? [envelopeId, userId, organizationId] : [envelopeId, userId],
   );
 
   return row ? mapEnvelopeRow(row) : null;
@@ -2041,8 +2159,9 @@ export async function listEnvelopesForUser(
   userId: string,
   filters: Partial<EnvelopeListFilters> = {},
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<DashboardEnvelopePage> {
-  return listEnvelopes(userId, "mine", filters, database);
+  return listEnvelopes(userId, "mine", filters, database, organizationId);
 }
 
 /**
@@ -2054,32 +2173,37 @@ export async function listTeamEnvelopesForUser(
   userId: string,
   filters: Partial<EnvelopeListFilters> = {},
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<DashboardEnvelopePage> {
-  return listEnvelopes(userId, "team", filters, database);
+  return listEnvelopes(userId, "team", filters, database, organizationId);
 }
 
 /**
- * Every envelope in the install, whoever sent it, each with its sender.
+ * Every envelope in the organisation, whoever sent it, each with its sender.
  * Other members' drafts are left out: a draft is its sender's own until it
- * is sent. For an administrator: the caller checks the role.
+ * is sent. For an organisation administrator: the caller checks the role.
  */
 export async function listAllEnvelopesForAdmin(
   adminUserId: string,
   filters: Partial<EnvelopeListFilters> = {},
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<DashboardEnvelopePage> {
-  return listEnvelopes(adminUserId, "all", filters, database);
+  return listEnvelopes(adminUserId, "all", filters, database, organizationId);
 }
 
 /** Whose envelopes a list shows: the viewer's, their teams', or all. */
 type EnvelopeListScope = "all" | "mine" | "team";
 
-function envelopeListScopeClause(scope: EnvelopeListScope): string {
+function envelopeListScopeClause(
+  scope: EnvelopeListScope,
+  organizationPlaceholder?: string,
+): string {
   switch (scope) {
     case "mine":
       return "user_id = $1";
     case "team":
-      return `(user_id = $1 OR (status <> 'draft' AND ${sharesTeamCondition("$1")}))`;
+      return `(user_id = $1 OR (status <> 'draft' AND ${sharesTeamCondition("$1", "envelopes", organizationPlaceholder)}))`;
     case "all":
       return "(status <> 'draft' OR user_id = $1)";
   }
@@ -2090,12 +2214,28 @@ async function listEnvelopes(
   scope: EnvelopeListScope,
   filters: Partial<EnvelopeListFilters>,
   database: DbExecutor,
+  organizationId?: string,
 ): Promise<DashboardEnvelopePage> {
   const parsedFilters = envelopeListFiltersSchema.parse(filters);
+  const orgId = await resolveEnvelopeOrganizationId(
+    viewerUserId,
+    organizationId,
+    database,
+  );
   // Lists of other people's envelopes name and search each sender.
   const showsSenders = scope !== "mine";
   const values: unknown[] = [viewerUserId];
-  const clauses = [envelopeListScopeClause(scope)];
+  let orgPlaceholder: string | undefined;
+
+  if (orgId) {
+    values.push(orgId);
+    orgPlaceholder = `$${String(values.length)}`;
+  }
+
+  const clauses = [
+    ...(orgPlaceholder ? [`organization_id = ${orgPlaceholder}`] : []),
+    envelopeListScopeClause(scope, orgPlaceholder),
+  ];
   let nextParamIndex = values.length + 1;
 
   if (parsedFilters.status) {
@@ -2253,8 +2393,16 @@ export async function getEnvelopeDetailDataForUser(
   userId: string,
   envelopeId: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<EnvelopeDetailData | null> {
-  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database);
+  const orgId = await resolveEnvelopeOrganizationId(
+    userId,
+    organizationId,
+    database,
+  );
+  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database, {
+    organizationId: orgId,
+  });
 
   if (!envelope) {
     return null;
@@ -2397,8 +2545,16 @@ export async function getDraftSignerStepDataForUser(
   userId: string,
   envelopeId: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<DraftSignerStepData | null> {
-  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database);
+  const orgId = await resolveEnvelopeOrganizationId(
+    userId,
+    organizationId,
+    database,
+  );
+  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database, {
+    organizationId: orgId,
+  });
 
   if (!envelope) {
     return null;
@@ -2410,7 +2566,7 @@ export async function getDraftSignerStepDataForUser(
     copyRecipients: await listCopyRecipientsForEnvelopeId(envelopeId, database),
     envelopeId,
     maxSigners: getMaxSignersPerEnvelope(),
-    part11Mode: (await readStoredSettings(database))?.part11Mode ?? false,
+    part11Mode: await readEnvelopePart11Mode(orgId, database),
     signers: (await listSignersForEnvelopeId(envelopeId, database)).map(
       (signer) => ({
         email: signer.email,
@@ -2433,13 +2589,22 @@ export async function getDraftEnvelopeDocumentForUser(
   envelopeId: string,
   {
     database = getDb(),
+    organizationId,
     storageService = createStorageService(),
   }: {
     database?: DbExecutor;
+    organizationId?: string;
     storageService?: StorageService;
   } = {},
 ): Promise<DraftEnvelopeDocument> {
-  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database);
+  const orgId = await resolveEnvelopeOrganizationId(
+    userId,
+    organizationId,
+    database,
+  );
+  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database, {
+    organizationId: orgId,
+  });
 
   if (!envelope) {
     throw new EnvelopeDocumentAccessError("Envelope not found.", 404);
@@ -2483,15 +2648,24 @@ export async function saveEnvelopeThumbnailForUser(
   body: Uint8Array,
   {
     database = getDb(),
+    organizationId,
     storageService = createStorageService(),
   }: {
     database?: DbExecutor;
+    organizationId?: string;
     storageService?: StorageService;
   } = {},
 ): Promise<void> {
   assertThumbnailImage(body);
 
-  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database);
+  const orgId = await resolveEnvelopeOrganizationId(
+    userId,
+    organizationId,
+    database,
+  );
+  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database, {
+    organizationId: orgId,
+  });
 
   if (!envelope) {
     throw new EnvelopeDocumentAccessError("Envelope not found.", 404);
@@ -2499,6 +2673,7 @@ export async function saveEnvelopeThumbnailForUser(
 
   const key = buildEnvelopeThumbnailKey({
     envelopeId: envelope.id,
+    organizationId: orgId,
     sourcePdfKey: envelope.sourcePdfKey,
     userId,
   });
@@ -2520,6 +2695,7 @@ export async function saveEnvelopeThumbnailForUser(
     userId,
     envelopeId,
     database,
+    { organizationId: orgId },
   );
 
   if (!envelopeAfterWrite) {
@@ -2546,14 +2722,23 @@ export async function getEnvelopeThumbnailForUser(
   {
     database = getDb(),
     ifNoneMatch,
+    organizationId,
     storageService = createStorageService(),
   }: {
     database?: DbExecutor;
     ifNoneMatch?: string | null;
+    organizationId?: string;
     storageService?: StorageService;
   } = {},
 ): Promise<EnvelopeThumbnail> {
-  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database);
+  const orgId = await resolveEnvelopeOrganizationId(
+    userId,
+    organizationId,
+    database,
+  );
+  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database, {
+    organizationId: orgId,
+  });
 
   if (!envelope) {
     throw new EnvelopeDocumentAccessError("Envelope not found.", 404);
@@ -2569,6 +2754,7 @@ export async function getEnvelopeThumbnailForUser(
     const picture = await storageService.getObjectStream(
       buildEnvelopeThumbnailKey({
         envelopeId: envelope.id,
+        organizationId: orgId,
         sourcePdfKey: envelope.sourcePdfKey,
         userId,
       }),
@@ -2592,11 +2778,20 @@ export async function getPrepareEnvelopeDataForUser(
   envelopeId: string,
   {
     database = getDb(),
+    organizationId,
   }: {
     database?: DbExecutor;
+    organizationId?: string;
   } = {},
 ): Promise<PrepareEnvelopeData | null> {
-  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database);
+  const orgId = await resolveEnvelopeOrganizationId(
+    userId,
+    organizationId,
+    database,
+  );
+  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database, {
+    organizationId: orgId,
+  });
 
   if (!envelope) {
     return null;
@@ -2637,8 +2832,16 @@ export async function getReviewEnvelopeDataForUser(
   userId: string,
   envelopeId: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<ReviewEnvelopeData | null> {
-  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database);
+  const orgId = await resolveEnvelopeOrganizationId(
+    userId,
+    organizationId,
+    database,
+  );
+  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database, {
+    organizationId: orgId,
+  });
 
   if (!envelope) {
     return null;
@@ -2660,7 +2863,7 @@ export async function getReviewEnvelopeDataForUser(
   const isEmpty = signers.length === 0 || fields.length === 0;
   const choiceProblem = describeChoiceProblem(signers, fields);
   const provider = configuredSigningProvider();
-  const part11Mode = (await readStoredSettings(database))?.part11Mode ?? false;
+  const part11Mode = await readEnvelopePart11Mode(orgId, database);
   const hasApprovers = signers.some((signer) => signer.role === "approver");
   const approverProblem =
     hasApprovers && part11Mode ? PART11_APPROVER_MESSAGE : null;
@@ -2786,14 +2989,15 @@ async function lockDraftEnvelope(
   userId: string,
   envelopeId: string,
   tx: DbExecutor,
+  organizationId?: string,
 ): Promise<void> {
   const locked = await tx.query(
     `
       SELECT id FROM envelopes
-      WHERE id = $1 AND user_id = $2 AND status = 'draft'
+      WHERE id = $1 AND user_id = $2 AND status = 'draft'${organizationId ? " AND organization_id = $3" : ""}
       FOR NO KEY UPDATE
     `,
-    [envelopeId, userId],
+    organizationId ? [envelopeId, userId, organizationId] : [envelopeId, userId],
   );
 
   if (locked.rowCount !== 1) {
@@ -2808,9 +3012,20 @@ export async function sendDraftEnvelope(
   userId: string,
   envelopeId: string,
   input: SendDraftEnvelopeInput,
-  { database = getDb(), expectedRecipients }: SendDraftEnvelopeOptions = {},
+  {
+    database = getDb(),
+    expectedRecipients,
+    organizationId,
+  }: SendDraftEnvelopeOptions = {},
 ): Promise<SendDraftEnvelopeResult> {
-  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database);
+  const orgId = await resolveEnvelopeOrganizationId(
+    userId,
+    organizationId,
+    database,
+  );
+  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database, {
+    organizationId: orgId,
+  });
 
   if (!envelope) {
     throw new EnvelopeMutationError("Envelope not found.", 404);
@@ -2875,7 +3090,7 @@ export async function sendDraftEnvelope(
 
   // In Part 11 mode each signer signs with their own verified account, and
   // the envelope keeps that rule even if the mode is turned off later.
-  const part11 = (await readStoredSettings(database))?.part11Mode ?? false;
+  const part11 = await readEnvelopePart11Mode(orgId, database);
 
   // Signatures in the signers' own names need the install's signing
   // provider. Part 11 envelopes are signed with the signers' accounts, and
@@ -2960,7 +3175,7 @@ export async function sendDraftEnvelope(
       );
     }
 
-    if (!(await hasEmbedOrigins(database))) {
+    if (!(await hasOrgEmbedOrigins(orgId, database))) {
       throw new EnvelopeMutationError(
         "Embedded signing is off: no site is allowed to show signing pages. An administrator can add one under Settings, Advanced Administration, Embedded signing.",
         400,
@@ -2991,6 +3206,7 @@ export async function sendDraftEnvelope(
     const accounts = await findSignerAccounts(
       signers.map((signer) => signer.email),
       database,
+      orgId,
     );
 
     for (const signer of signers) {
@@ -3076,16 +3292,26 @@ export async function sendDraftEnvelope(
             reminder_interval_days = $6
           WHERE id = $3
             AND user_id = $4
-            AND status = 'draft'
+            AND status = 'draft'${orgId ? "\n            AND organization_id = $7" : ""}
         `,
-        [
-          sentAt,
-          sentAt,
-          envelopeId,
-          userId,
-          expiresAt,
-          input.reminderIntervalDays ?? null,
-        ],
+        orgId
+          ? [
+              sentAt,
+              sentAt,
+              envelopeId,
+              userId,
+              expiresAt,
+              input.reminderIntervalDays ?? null,
+              orgId,
+            ]
+          : [
+              sentAt,
+              sentAt,
+              envelopeId,
+              userId,
+              expiresAt,
+              input.reminderIntervalDays ?? null,
+            ],
       );
 
       if (updatedEnvelope.rowCount !== 1) {
@@ -3311,7 +3537,7 @@ export async function sendDraftEnvelope(
   let branding: Branding;
 
   try {
-    branding = await getBranding();
+    branding = await loadEnvelopeBranding(orgId);
     invitationMessageIds.set(
       firstSigner.id,
       (
@@ -3345,9 +3571,11 @@ export async function sendDraftEnvelope(
             updated_at = $1
           WHERE id = $2
             AND user_id = $3
-            AND status = 'sent'
+            AND status = 'sent'${orgId ? "\n            AND organization_id = $4" : ""}
         `,
-        [envelope.updatedAt, envelopeId, userId],
+        orgId
+          ? [envelope.updatedAt, envelopeId, userId, orgId]
+          : [envelope.updatedAt, envelopeId, userId],
       );
 
       // Something else ended the envelope after it went out (it was voided,
@@ -3512,8 +3740,18 @@ export async function changeEnvelopeDeadline(
   {
     database = getDb(),
     nowUnixTimestamp = Math.floor(Date.now() / 1000),
-  }: { database?: DbPool; nowUnixTimestamp?: number } = {},
+    organizationId,
+  }: {
+    database?: DbPool;
+    nowUnixTimestamp?: number;
+    organizationId?: string;
+  } = {},
 ): Promise<ChangeDeadlineResponse> {
+  const orgId = await resolveEnvelopeOrganizationId(
+    userId,
+    organizationId,
+    database,
+  );
   const expiresAt = deadlineFromDays(nowUnixTimestamp, input.expiresInDays);
 
   await withTransaction(async (tx) => {
@@ -3525,13 +3763,13 @@ export async function changeEnvelopeDeadline(
       `
         SELECT expires_at AS "expiresAt", status
         FROM envelopes
-        WHERE id = $1 AND user_id = $2
+        WHERE id = $1 AND user_id = $2${orgId ? " AND organization_id = $3" : ""}
         -- The lock an UPDATE takes, not FOR UPDATE: storing an audit event
         -- needs a share of this row for its foreign key, and FOR UPDATE
         -- would deadlock with a signer opening the signing page.
         FOR NO KEY UPDATE
       `,
-      [envelopeId, userId],
+      orgId ? [envelopeId, userId, orgId] : [envelopeId, userId],
     );
 
     if (!current) {
@@ -3549,9 +3787,11 @@ export async function changeEnvelopeDeadline(
       `
         UPDATE envelopes
         SET expires_at = $1, expiry_notified_at = NULL, updated_at = $2
-        WHERE id = $3
+        WHERE id = $3${orgId ? " AND organization_id = $4" : ""}
       `,
-      [expiresAt, nowUnixTimestamp, envelopeId],
+      orgId
+        ? [expiresAt, nowUnixTimestamp, envelopeId, orgId]
+        : [expiresAt, nowUnixTimestamp, envelopeId],
     );
     await tx.query(
       `
@@ -3622,9 +3862,15 @@ export async function correctSentEnvelopeSigner(
     database = getDb(),
     emailService,
     nowUnixTimestamp = Math.floor(Date.now() / 1000),
+    organizationId,
   }: CorrectSentEnvelopeSignerOptions = {},
 ): Promise<CorrectSentSignerResult> {
   const parsedInput = correctSentSignerSchema.parse(input);
+  const orgId = await resolveEnvelopeOrganizationId(
+    userId,
+    organizationId,
+    database,
+  );
 
   if (await isEmbeddedEnvelope(envelopeId, database, userId)) {
     throw new EnvelopeMutationError(EMBEDDED_SIGNER_CORRECTION_MESSAGE, 409);
@@ -3633,7 +3879,7 @@ export async function correctSentEnvelopeSigner(
   // Read settings before taking the envelope lock: an uncached read inside the
   // transaction borrows a second pool connection, and overlapping corrections
   // holding the others while they wait on the lock would starve it.
-  const branding = await getBranding();
+  const branding = await loadEnvelopeBranding(orgId);
   const emailAddresses = emailService ? null : await resolveEmailAddresses();
 
   return withTransaction(async (tx) => {
@@ -3657,10 +3903,10 @@ export async function correctSentEnvelopeSigner(
           updated_at AS "updatedAt",
           user_id AS "userId"
         FROM envelopes
-        WHERE id = $1 AND user_id = $2
+        WHERE id = $1 AND user_id = $2${orgId ? " AND organization_id = $3" : ""}
         FOR NO KEY UPDATE
       `,
-      [envelopeId, userId],
+      orgId ? [envelopeId, userId, orgId] : [envelopeId, userId],
     );
 
     if (!envelope) {
@@ -3851,9 +4097,9 @@ export async function correctSentEnvelopeSigner(
       `
         UPDATE envelopes
         SET updated_at = $1
-        WHERE id = $2
+        WHERE id = $2${orgId ? " AND organization_id = $3" : ""}
       `,
-      [nowUnixTimestamp, envelopeId],
+      orgId ? [nowUnixTimestamp, envelopeId, orgId] : [nowUnixTimestamp, envelopeId],
     );
 
     if (invitationNeeded && issuedLink) {
@@ -3962,19 +4208,33 @@ export async function changeEnvelopeReminders(
   {
     database = getDb(),
     nowUnixTimestamp = Math.floor(Date.now() / 1000),
-  }: { database?: DbExecutor; nowUnixTimestamp?: number } = {},
+    organizationId,
+  }: {
+    database?: DbExecutor;
+    nowUnixTimestamp?: number;
+    organizationId?: string;
+  } = {},
 ): Promise<ChangeRemindersResponse> {
+  const orgId = await resolveEnvelopeOrganizationId(
+    userId,
+    organizationId,
+    database,
+  );
   const updated = await database.query(
     `
       UPDATE envelopes
       SET reminder_interval_days = $1, updated_at = $2
-      WHERE id = $3 AND user_id = $4 AND status = 'sent'
+      WHERE id = $3 AND user_id = $4 AND status = 'sent'${orgId ? " AND organization_id = $5" : ""}
     `,
-    [reminderIntervalDays, nowUnixTimestamp, envelopeId, userId],
+    orgId
+      ? [reminderIntervalDays, nowUnixTimestamp, envelopeId, userId, orgId]
+      : [reminderIntervalDays, nowUnixTimestamp, envelopeId, userId],
   );
 
   if (updated.rowCount !== 1) {
-    const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database);
+    const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database, {
+      organizationId: orgId,
+    });
 
     throw envelope
       ? new EnvelopeMutationError(
@@ -4029,10 +4289,18 @@ async function voidSentEnvelopeOnce(
   {
     database = getDb(),
     emailService: givenEmailService,
+    organizationId,
     storageService: givenStorageService,
   }: VoidEnvelopeOptions = {},
 ): Promise<VoidEnvelopeResult> {
-  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database);
+  const orgId = await resolveEnvelopeOrganizationId(
+    userId,
+    organizationId,
+    database,
+  );
+  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database, {
+    organizationId: orgId,
+  });
 
   if (!envelope) {
     throw new EnvelopeMutationError("Envelope not found.", 404);
@@ -4103,6 +4371,7 @@ async function voidSentEnvelopeOnce(
   };
   const storageIdentity = {
     envelopeId,
+    organizationId: orgId,
     userId,
   };
   const canonicalCertificate = {
@@ -4144,12 +4413,12 @@ async function voidSentEnvelopeOnce(
       `
         SELECT status
         FROM envelopes
-        WHERE id = $1 AND user_id = $2
+        WHERE id = $1 AND user_id = $2${orgId ? " AND organization_id = $3" : ""}
         -- The lock an UPDATE takes, not FOR UPDATE: storing an audit event
         -- needs a share of this row for its foreign key.
         FOR NO KEY UPDATE
       `,
-      [envelopeId, userId],
+      orgId ? [envelopeId, userId, orgId] : [envelopeId, userId],
     );
 
     if (!locked) {
@@ -4239,17 +4508,28 @@ async function voidSentEnvelopeOnce(
           recipient_evidence_sha256 = $7
         WHERE id = $4
           AND user_id = $5
-          AND status = 'sent'
+          AND status = 'sent'${orgId ? "\n          AND organization_id = $8" : ""}
       `,
-      [
-        certificate.key,
-        voidedAt,
-        voidedAt,
-        envelopeId,
-        userId,
-        certificate.sha256,
-        recipientCertificate.sha256,
-      ],
+      orgId
+        ? [
+            certificate.key,
+            voidedAt,
+            voidedAt,
+            envelopeId,
+            userId,
+            certificate.sha256,
+            recipientCertificate.sha256,
+            orgId,
+          ]
+        : [
+            certificate.key,
+            voidedAt,
+            voidedAt,
+            envelopeId,
+            userId,
+            certificate.sha256,
+            recipientCertificate.sha256,
+          ],
     );
 
     if (updatedEnvelope.rowCount !== 1) {
@@ -4306,7 +4586,7 @@ async function voidSentEnvelopeOnce(
   });
 
   if (emailService && invitedSigners.length > 0) {
-    const branding = await getBranding().catch(() => null);
+    const branding = await loadEnvelopeBranding(orgId).catch(() => null);
 
     await Promise.all(
       invitedSigners.map(async (signer) => {
@@ -4361,9 +4641,17 @@ export async function replaceDraftEnvelopeFields(
   envelopeId: string,
   input: unknown,
   database: DbPool = getDb(),
+  organizationId?: string,
 ): Promise<ReplaceDraftFieldsResult> {
   const parsedInput = replaceFieldsSchema.parse(input);
-  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database);
+  const orgId = await resolveEnvelopeOrganizationId(
+    userId,
+    organizationId,
+    database,
+  );
+  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database, {
+    organizationId: orgId,
+  });
 
   if (!envelope) {
     throw new EnvelopeMutationError("Envelope not found.", 404);
@@ -4406,7 +4694,7 @@ export async function replaceDraftEnvelopeFields(
   });
 
   const { fields, fieldsRevision } = await withTransaction(async (tx) => {
-    await lockDraftEnvelope(userId, envelopeId, tx);
+    await lockDraftEnvelope(userId, envelopeId, tx, orgId);
 
     // Under the draft's lock, so two saves (or a signer removal) cannot both
     // pass this check: a save made against an older list (from a page the
@@ -4515,10 +4803,12 @@ export async function replaceDraftEnvelopeFields(
       `
         UPDATE envelopes
         SET updated_at = $1, fields_revision = fields_revision + 1
-        WHERE id = $2 AND user_id = $3
+        WHERE id = $2 AND user_id = $3${orgId ? " AND organization_id = $4" : ""}
         RETURNING fields_revision
       `,
-      [updatedAt, envelopeId, userId],
+      orgId
+        ? [updatedAt, envelopeId, userId, orgId]
+        : [updatedAt, envelopeId, userId],
     );
     const savedFields =
       (await listFieldsForEnvelopeIds([envelopeId], tx)).get(envelopeId) ?? [];
@@ -4543,9 +4833,17 @@ export async function replaceDraftEnvelopeSigners(
   envelopeId: string,
   input: unknown,
   database: DbPool = getDb(),
+  organizationId?: string,
 ): Promise<ReplaceDraftSignersResult> {
   const parsedInput = replaceSignersSchema.parse(input);
-  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database);
+  const orgId = await resolveEnvelopeOrganizationId(
+    userId,
+    organizationId,
+    database,
+  );
+  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database, {
+    organizationId: orgId,
+  });
 
   if (!envelope) {
     throw new EnvelopeMutationError("Envelope not found.", 404);
@@ -4663,7 +4961,7 @@ export async function replaceDraftEnvelopeSigners(
   });
 
   await withTransaction(async (tx) => {
-    await lockDraftEnvelope(userId, envelopeId, tx);
+    await lockDraftEnvelope(userId, envelopeId, tx, orgId);
 
     // Copy recipients hold nothing but a name and an address while the
     // envelope is a draft, so they are simply written again below.
@@ -4845,14 +5143,16 @@ export async function replaceDraftEnvelopeSigners(
         ? `
             UPDATE envelopes
             SET updated_at = $1, fields_revision = fields_revision + 1
-            WHERE id = $2 AND user_id = $3
+            WHERE id = $2 AND user_id = $3${orgId ? " AND organization_id = $4" : ""}
           `
         : `
             UPDATE envelopes
             SET updated_at = $1
-            WHERE id = $2 AND user_id = $3
+            WHERE id = $2 AND user_id = $3${orgId ? " AND organization_id = $4" : ""}
           `,
-      [updatedAt, envelopeId, userId],
+      orgId
+        ? [updatedAt, envelopeId, userId, orgId]
+        : [updatedAt, envelopeId, userId],
     );
   }, database);
 
@@ -4888,13 +5188,22 @@ export async function deleteDraftEnvelope(
   envelopeId: string,
   {
     database = getDb(),
+    organizationId,
     storageService = createStorageService(),
   }: {
     database?: DbExecutor;
+    organizationId?: string;
     storageService?: StorageService;
   } = {},
 ): Promise<EnvelopeRecord> {
-  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database);
+  const orgId = await resolveEnvelopeOrganizationId(
+    userId,
+    organizationId,
+    database,
+  );
+  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database, {
+    organizationId: orgId,
+  });
 
   if (!envelope) {
     throw new EnvelopeMutationError("Envelope not found.", 404);
@@ -4910,9 +5219,9 @@ export async function deleteDraftEnvelope(
   const deleteResult = await database.query(
     `
       DELETE FROM envelopes
-      WHERE id = $1 AND user_id = $2 AND status = 'draft'
+      WHERE id = $1 AND user_id = $2 AND status = 'draft'${orgId ? " AND organization_id = $3" : ""}
     `,
-    [envelopeId, userId],
+    orgId ? [envelopeId, userId, orgId] : [envelopeId, userId],
   );
 
   if (deleteResult.rowCount !== 1) {
@@ -4932,6 +5241,7 @@ export async function deleteDraftEnvelope(
     .deleteObject(
       buildEnvelopeThumbnailKey({
         envelopeId,
+        organizationId: orgId,
         sourcePdfKey: envelope.sourcePdfKey,
         userId,
       }),

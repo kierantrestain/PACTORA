@@ -19,6 +19,7 @@ export async function GET(request: Request) {
     return NextResponse.json(
       await listDeliveries(session.user.id, {
         cursor: params.get("cursor"),
+        organizationId: session.organizationId,
         search: params.get("q"),
         status: params.get("status"),
       }),

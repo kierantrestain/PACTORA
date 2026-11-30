@@ -6,24 +6,32 @@ import {
   queryOne,
   withTransaction,
 } from "./db/connection.ts";
-import { revokeApiKeysForUser } from "./api-keys.ts";
-import { CURRENT_IDENTITY_VERIFIED_AT_SQL } from "./part11.ts";
+import {
+  getDefaultInstallOrganizationId,
+  getPrimaryOrganizationIdForUser,
+  isOrgAdminRole,
+  isOrgOwnerRole,
+  normalizeOrganizationRole,
+  type OrganizationRole,
+} from "./organizations.ts";
 import type { RequestClient } from "./security/request.ts";
 import { recordSystemAuditEvent } from "./services/system-audit.ts";
 
-// The accounts on this install and who among them is an administrator.
+// The members of an organisation and their organisation-scoped roles
+// (owner, admin, member).
 //
-// An administrator can make another account an administrator or take that
-// role away, their own included. There is always at least one: the last
-// administrator cannot be removed, and neither can the last one whose
-// account is not on its way to being closed.
+// An owner can manage all roles (owner, admin, member). An admin can promote
+// members to admin or demote admins to member, but cannot assign or change
+// the owner role. The last active owner cannot be demoted, and changing a
+// member's organisation role never alters platform administration or roles in
+// any other organisation.
 
 /** Serializes role changes, so two removals cannot both leave "one more". */
 export const ROLE_CHANGE_LOCK_ID = 746108324;
 const MAX_LISTED_PEOPLE = 500;
 const MAX_SEARCH_LENGTH = 100;
 
-export type PersonRole = "admin" | "user";
+export type PersonRole = OrganizationRole | "user";
 
 export type Person = {
   /** The account has asked to be closed and is waiting out its notice. */
@@ -41,7 +49,7 @@ export type Person = {
   identityVerifiedAt: number | null;
   identityVerificationNote: string | null;
   name: string;
-  role: PersonRole;
+  role: OrganizationRole;
   /** When wrong passwords at signing locked the account for signing. */
   signingLockedAt: number | null;
   /** Signs in with an authenticator code after the password. */
@@ -49,8 +57,10 @@ export type Person = {
 };
 
 export type PeopleList = {
-  /** Administrators among every account, not only the ones listed. */
+  /** Owners and administrators in this organisation, not only the ones listed. */
   administratorCount: number;
+  /** Owners in this organisation. */
+  ownerCount?: number;
   /** The first accounts that match, at most five hundred of them. */
   people: Person[];
   /** How many accounts match. More than `people` holds when it was cut. */
@@ -82,15 +92,23 @@ type PersonRow = {
   twoFactorEnabled: boolean | null;
 };
 
+const MEMBERSHIP_IDENTITY_VERIFIED_AT_SQL = `
+  CASE
+    WHEN m.identity_verified_name IS NOT DISTINCT FROM u.name
+      AND lower(m.identity_verified_email) = lower(u.email)
+    THEN m.identity_verified_at
+  END
+`;
+
 const PERSON_COLUMNS = `
   u.id,
   u.name,
   u.email,
-  u.role,
+  m.role,
   u."emailVerified" AS "emailVerified",
   u."createdAt" AS "createdAt",
-  ${CURRENT_IDENTITY_VERIFIED_AT_SQL} AS "identityVerifiedAt",
-  u.identity_verification_note AS "identityVerificationNote",
+  ${MEMBERSHIP_IDENTITY_VERIFIED_AT_SQL} AS "identityVerifiedAt",
+  m.identity_verification_note AS "identityVerificationNote",
   u.signing_locked_at AS "signingLockedAt",
   u."twoFactorEnabled" AS "twoFactorEnabled",
   EXISTS (
@@ -101,6 +119,7 @@ const PERSON_COLUMNS = `
     FROM signers s
     JOIN envelopes e ON e.id = s.envelope_id
     WHERE s.user_id = u.id
+      AND e.organization_id = m.organization_id
       AND e.part11
       AND e.status = 'sent'
       AND s.status IN ('pending', 'notified')
@@ -118,7 +137,7 @@ function mapPerson(row: PersonRow): Person {
     identityVerificationNote: row.identityVerificationNote ?? null,
     identityVerifiedAt: row.identityVerifiedAt ?? null,
     name: row.name,
-    role: row.role === "admin" ? "admin" : "user",
+    role: normalizeOrganizationRole(row.role) ?? "member",
     signingLockedAt: row.signingLockedAt ?? null,
     twoFactorEnabled: row.twoFactorEnabled === true,
   };
@@ -131,40 +150,68 @@ const MATCHES_SEARCH = `(
 )`;
 
 /**
- * The accounts, administrators first, then by name. The list stops at five
- * hundred, so the search is done here and not on what a page was sent: an
- * account further down has to be findable, or it could never be made an
- * administrator.
+ * The members of an organisation, owners and administrators first, then by
+ * name. The list stops at five hundred, so the search is done here and not
+ * on what a page was sent.
  */
 export async function listPeople(
-  { search = "" }: { search?: string } = {},
+  {
+    organizationId,
+    search = "",
+  }: { organizationId?: string; search?: string } = {},
   database: DbExecutor = getDb(),
 ): Promise<PeopleList> {
+  const orgId =
+    organizationId ?? (await getDefaultInstallOrganizationId(database));
+
+  if (!orgId) {
+    return {
+      administratorCount: 0,
+      ownerCount: 0,
+      people: [],
+      total: 0,
+    };
+  }
+
   const needle = search.trim().toLowerCase().slice(0, MAX_SEARCH_LENGTH);
   const rows = await queryMany<PersonRow>(
     database,
     `
       SELECT ${PERSON_COLUMNS}
-      FROM "user" u
-      WHERE ${MATCHES_SEARCH}
-      ORDER BY (u.role = 'admin') DESC, lower(u.name) ASC, u.id ASC
+      FROM public.organization_memberships m
+      JOIN public."user" u ON u.id = m.user_id
+      WHERE m.organization_id = $2
+        AND ${MATCHES_SEARCH}
+      ORDER BY
+        (m.role = 'owner') DESC,
+        (m.role = 'admin') DESC,
+        lower(u.name) ASC,
+        u.id ASC
       LIMIT ${MAX_LISTED_PEOPLE}
     `,
-    [needle],
+    [needle, orgId],
   );
-  const counts = await queryOne<{ administratorCount: number; total: number }>(
+  const counts = await queryOne<{
+    administratorCount: number;
+    ownerCount: number;
+    total: number;
+  }>(
     database,
     `
       SELECT
         count(*) FILTER (WHERE ${MATCHES_SEARCH})::int AS total,
-        count(*) FILTER (WHERE u.role = 'admin')::int AS "administratorCount"
-      FROM "user" u
+        count(*) FILTER (WHERE m.role IN ('owner', 'admin'))::int AS "administratorCount",
+        count(*) FILTER (WHERE m.role = 'owner')::int AS "ownerCount"
+      FROM public.organization_memberships m
+      JOIN public."user" u ON u.id = m.user_id
+      WHERE m.organization_id = $2
     `,
-    [needle],
+    [needle, orgId],
   );
 
   return {
     administratorCount: counts?.administratorCount ?? 0,
+    ownerCount: counts?.ownerCount ?? 0,
     people: rows.map(mapPerson),
     // Never fewer than are listed, should an account arrive in between.
     total: Math.max(counts?.total ?? 0, rows.length),
@@ -172,53 +219,100 @@ export async function listPeople(
 }
 
 /**
- * The administrator who keeps the organization's records: the one who has
- * been here longest and whose own account is not on its way to being
- * closed. `exceptUserId` is the account that is giving the records up.
- * Returns null when there is no such administrator.
+ * The administrator who keeps an organisation's records: the owner or
+ * administrator who has been in this organisation longest and whose own
+ * account is not on its way to being closed. `exceptUserId` is the account
+ * that is giving the records up. Returns null when there is no such
+ * administrator in the organisation.
  */
 export async function findRecordKeeper(
   exceptUserId: string,
   database: DbExecutor,
+  organizationId?: string,
 ): Promise<string | null> {
+  const orgId =
+    organizationId ??
+    (await getPrimaryOrganizationIdForUser(exceptUserId, database)) ??
+    (await getDefaultInstallOrganizationId(database));
+
+  if (!orgId) {
+    return null;
+  }
+
   const keeper = await queryOne<{ id: string }>(
     database,
     `
       SELECT u.id
-      FROM "user" u
-      WHERE u.id <> $1
-        AND u.role = 'admin'
+      FROM public.organization_memberships m
+      JOIN public."user" u ON u.id = m.user_id
+      WHERE m.organization_id = $2
+        AND m.user_id <> $1
+        AND m.role IN ('owner', 'admin')
         AND NOT EXISTS (
           SELECT 1 FROM account_closure_requests c WHERE c.user_id = u.id
         )
-      ORDER BY u."createdAt" ASC, u.id ASC
+      ORDER BY (m.role = 'owner') DESC, m.joined_at ASC, u."createdAt" ASC, u.id ASC
       LIMIT 1
     `,
-    [exceptUserId],
+    [exceptUserId, orgId],
   );
 
   return keeper?.id ?? null;
 }
 
-export function parsePersonRole(value: unknown): PersonRole | null {
-  return value === "admin" || value === "user" ? value : null;
+export function parsePersonRole(value: unknown): OrganizationRole | null {
+  return normalizeOrganizationRole(value);
 }
 
 /**
- * Makes an account an administrator, or an ordinary account again, for the
- * administrator `actingUserId`. Returns the account as it now is.
- *
- * Whoever calls this has already checked that the acting account is an
- * administrator, but that was before this waited its turn. Another
- * administrator may have taken the role away in the meantime, so it is
- * looked at again here, where no role can change underneath it. Without
- * that, a request already under way would let someone who has just been
- * removed put themselves back.
- *
- * Taking the role away also takes away the finished envelopes the account
- * was handed from closed accounts. Those were given to an administrator to
- * keep for the organization, so they go to one who stays. The envelopes
- * the account sent itself are its own and stay where they are.
+ * Revokes only the API keys belonging to `targetUserId` within `organizationId`.
+ */
+async function revokeOrgApiKeysForUser(
+  userId: string,
+  organizationId: string,
+  reason: string,
+  tx: DbExecutor,
+  actor: { email: string | null; userId: string | null },
+): Promise<number> {
+  const revokedAt = Math.floor(Date.now() / 1000);
+  const revoked = await tx.query<{ id: string; name: string; prefix: string }>(
+    `
+      UPDATE api_keys
+      SET revoked_at = $1
+      WHERE user_id = $2
+        AND organization_id = $3
+        AND revoked_at IS NULL
+      RETURNING id, name, prefix
+    `,
+    [revokedAt, userId, organizationId],
+  );
+
+  for (const key of revoked.rows) {
+    await recordSystemAuditEvent(
+      {
+        actorEmail: actor.email,
+        actorUserId: actor.userId,
+        createdAt: revokedAt,
+        event: "api_key_revoked",
+        metadata: {
+          apiKeyId: key.id,
+          name: key.name,
+          prefix: key.prefix,
+          reason,
+        },
+        organizationId,
+        targetUserId: userId,
+      },
+      tx,
+    );
+  }
+
+  return revoked.rowCount ?? 0;
+}
+
+/**
+ * Updates a member's role within an organisation. Never modifies platform
+ * administration or roles in any other organisation.
  */
 export async function setPersonRole(
   actingUserId: string,
@@ -226,37 +320,76 @@ export async function setPersonRole(
   role: PersonRole,
   database: DbPool = getDb(),
   client: RequestClient = {},
+  organizationId?: string,
 ): Promise<Person> {
+  const nextRole = normalizeOrganizationRole(role);
+
+  if (!nextRole) {
+    throw new PeopleError("Choose a valid role.", 400);
+  }
+
+  const orgId =
+    organizationId ??
+    (await getPrimaryOrganizationIdForUser(actingUserId, database)) ??
+    (await getDefaultInstallOrganizationId(database));
+
+  if (!orgId) {
+    throw new PeopleError("No organisation found.", 400);
+  }
+
   return withTransaction(async (tx) => {
     await tx.query("SELECT pg_advisory_xact_lock($1)", [ROLE_CHANGE_LOCK_ID]);
 
     const actor = await queryOne<{ email: string; role: string }>(
       tx,
-      `SELECT u.role, u.email FROM "user" u WHERE u.id = $1`,
-      [actingUserId],
+      `
+        SELECT m.role, u.email
+        FROM public.organization_memberships m
+        JOIN public."user" u ON u.id = m.user_id
+        WHERE m.organization_id = $1 AND m.user_id = $2
+      `,
+      [orgId, actingUserId],
     );
 
-    if (actor?.role !== "admin") {
+    if (!actor || !isOrgAdminRole(actor.role)) {
       throw new PeopleError("Only an administrator can do this.", 403);
     }
 
     const target = await queryOne<PersonRow>(
       tx,
-      `SELECT ${PERSON_COLUMNS} FROM "user" u WHERE u.id = $1 FOR UPDATE OF u`,
-      [targetUserId],
+      `
+        SELECT ${PERSON_COLUMNS}
+        FROM public.organization_memberships m
+        JOIN public."user" u ON u.id = m.user_id
+        WHERE m.organization_id = $1 AND m.user_id = $2
+        FOR UPDATE OF m, u
+      `,
+      [orgId, targetUserId],
     );
 
     if (!target) {
       throw new PeopleError("That account no longer exists.", 404);
     }
 
-    if (target.role === role) {
+    const currentRole = normalizeOrganizationRole(target.role) ?? "member";
+
+    if (
+      (isOrgOwnerRole(currentRole) || isOrgOwnerRole(nextRole)) &&
+      !isOrgOwnerRole(actor.role)
+    ) {
+      throw new PeopleError(
+        "Only an organisation owner can assign or change the owner role.",
+        403,
+      );
+    }
+
+    if (currentRole === nextRole) {
       return mapPerson(target);
     }
 
     let keeperId: string | null = null;
 
-    if (role === "admin") {
+    if (isOrgAdminRole(nextRole) && !isOrgAdminRole(currentRole)) {
       if (!target.emailVerified) {
         throw new PeopleError(
           "This person has not confirmed their email address yet. They can be made an administrator once they have.",
@@ -270,9 +403,37 @@ export async function setPersonRole(
           409,
         );
       }
-    } else {
-      // The administrator who stays, and who takes over the records.
-      keeperId = await findRecordKeeper(targetUserId, tx);
+    }
+
+    if (isOrgOwnerRole(currentRole) && !isOrgOwnerRole(nextRole)) {
+      const otherOwner = await queryOne<{ user_id: string }>(
+        tx,
+        `
+          SELECT m.user_id
+          FROM public.organization_memberships m
+          WHERE m.organization_id = $1
+            AND m.user_id <> $2
+            AND m.role = 'owner'
+            AND NOT EXISTS (
+              SELECT 1 FROM account_closure_requests c WHERE c.user_id = m.user_id
+            )
+          LIMIT 1
+        `,
+        [orgId, targetUserId],
+      );
+
+      if (!otherOwner) {
+        throw new PeopleError(
+          "There has to be at least one owner for this organisation. Make someone else an owner first.",
+          409,
+        );
+      }
+    }
+
+    if (isOrgAdminRole(currentRole) && !isOrgAdminRole(nextRole)) {
+      // The administrator who stays in this organisation, and who takes over
+      // the handed-over records.
+      keeperId = await findRecordKeeper(targetUserId, tx, orgId);
 
       if (!keeperId) {
         throw new PeopleError(
@@ -282,18 +443,22 @@ export async function setPersonRole(
       }
     }
 
+    const now = Math.floor(Date.now() / 1000);
+
     await tx.query(
-      `UPDATE "user" SET role = $1, "updatedAt" = now() WHERE id = $2`,
-      [role, targetUserId],
+      `
+        UPDATE public.organization_memberships
+        SET role = $1, updated_at = $2
+        WHERE organization_id = $3 AND user_id = $4
+      `,
+      [nextRole, now, orgId, targetUserId],
     );
 
-    if (role === "user") {
-      // A key acts as its administrator. One who is no longer one loses
-      // their keys for good, so making them one again later does not
-      // quietly bring old keys back. Done before the audit event below:
-      // revokeApiKey locks a key row and then the audit chain, so this
-      // takes them in the same order and the two cannot deadlock.
-      await revokeApiKeysForUser(targetUserId, "role_removed", tx, {
+    if (isOrgAdminRole(currentRole) && !isOrgAdminRole(nextRole)) {
+      // A key acts as its administrator within this organisation. One who is
+      // no longer an org administrator loses only their keys in this
+      // organisation.
+      await revokeOrgApiKeysForUser(targetUserId, orgId, "role_removed", tx, {
         email: actor.email,
         userId: actingUserId,
       });
@@ -306,11 +471,12 @@ export async function setPersonRole(
         event: "role_changed",
         ipAddress: client.ipAddress ?? null,
         metadata: {
-          from: target.role,
+          from: currentRole,
           targetEmail: target.email,
           targetName: target.name,
-          to: role,
+          to: nextRole,
         },
+        organizationId: orgId,
         targetUserId,
         userAgent: client.userAgent ?? null,
       },
@@ -318,25 +484,26 @@ export async function setPersonRole(
     );
 
     if (keeperId) {
-      // The account's row has been held since it was read above. A closed
-      // account's envelopes are handed over only while holding the
-      // keeper's row too, so none can arrive here after this has looked.
+      // The account's row has been held since it was read above. Move only
+      // handed-over envelopes belonging to this organisation.
       const moved = await tx.query(
         `
           UPDATE envelopes
           SET user_id = $1
-          WHERE user_id = $2 AND handed_over_at IS NOT NULL
+          WHERE user_id = $2
+            AND organization_id = $3
+            AND handed_over_at IS NOT NULL
         `,
-        [keeperId, targetUserId],
+        [keeperId, targetUserId, orgId],
       );
 
       if ((moved.rowCount ?? 0) > 0) {
         console.info(
-          `Moved ${moved.rowCount} handed-over envelopes from ${targetUserId}, no longer an administrator, to ${keeperId}.`,
+          `Moved ${moved.rowCount} handed-over envelopes from ${targetUserId}, no longer an administrator in ${orgId}, to ${keeperId}.`,
         );
       }
     }
 
-    return mapPerson({ ...target, role });
+    return mapPerson({ ...target, role: nextRole });
   }, database);
 }

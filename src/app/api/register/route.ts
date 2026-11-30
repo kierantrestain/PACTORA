@@ -5,6 +5,7 @@ import { getAuth } from "@/lib/auth/server";
 import { runAsSetup } from "@/lib/auth/setup-context";
 import {
   decideOwnerRegistration,
+  readOwnerProvisioningToken,
   resolveOwnerProvisioning,
 } from "@/lib/owner-provisioning";
 import { logRouteError, logSecurityEvent } from "@/lib/security/logging";
@@ -14,6 +15,7 @@ import {
 } from "@/lib/security/route-controls";
 import { getClientIpAddress, getRequestPathname } from "@/lib/security/request";
 import { completeSetup, SetupError } from "@/lib/setup";
+import { isMultiTenantHosted } from "@/lib/utils/env";
 
 // Registration of the first owner, on an empty database: token-free where
 // resolveOwnerProvisioning finds the deployment access-protected or local,
@@ -93,8 +95,30 @@ export async function POST(request: Request) {
     string,
     unknown
   > | null;
+
+  if (isMultiTenantHosted()) {
+    const providedToken =
+      typeof body?.provisioningToken === "string"
+        ? body.provisioningToken.trim()
+        : "";
+    const configuredToken = readOwnerProvisioningToken();
+
+    if (!configuredToken || !providedToken) {
+      return NextResponse.json(
+        {
+          code: "use_standard_signup",
+          error: "Create an account on the sign-up page.",
+        },
+        { status: 409 },
+      );
+    }
+  }
+
+  const provisioning = isMultiTenantHosted()
+    ? ({ mode: "provisioning-required", tokenAccepted: true } as const)
+    : resolveOwnerProvisioning();
   const decision = decideOwnerRegistration(
-    resolveOwnerProvisioning(),
+    provisioning,
     body?.provisioningToken,
   );
 

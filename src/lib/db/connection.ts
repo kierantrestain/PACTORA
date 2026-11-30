@@ -131,6 +131,30 @@ export async function withTransaction<T>(
   }
 }
 
+/**
+ * Runs a transaction with PostgreSQL's session-local `app.current_organization_id`
+ * set so Row-Level Security (RLS) policies enforce tenant isolation at the
+ * database layer as defence in depth.
+ */
+export async function withTenantTransaction<T>(
+  organizationId: string,
+  run: (client: PoolClient) => Promise<T>,
+  pool: Pool = getDb(),
+): Promise<T> {
+  if (!organizationId || organizationId.trim().length === 0) {
+    throw new Error("withTenantTransaction requires a non-empty organizationId.");
+  }
+
+  return withTransaction(async (client) => {
+    await client.query(
+      "select set_config('app.current_organization_id', $1, true)",
+      [organizationId],
+    );
+
+    return run(client);
+  }, pool);
+}
+
 export async function queryOne<T extends QueryResultRow>(
   db: DbExecutor,
   text: string,

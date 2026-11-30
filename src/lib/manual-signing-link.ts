@@ -37,6 +37,7 @@ export async function issueManualSigningLink(
     actor: { email: string; id: string };
     envelopeId: string;
     ipAddress?: string | null;
+    organizationId?: string;
     signerId: string;
     userAgent?: string | null;
   },
@@ -44,8 +45,16 @@ export async function issueManualSigningLink(
     database = getDb(),
     env = process.env,
     now = Math.floor(Date.now() / 1000),
-  }: { database?: DbPool; env?: EnvSource; now?: number } = {},
+    organizationId,
+  }: {
+    database?: DbPool;
+    env?: EnvSource;
+    now?: number;
+    organizationId?: string;
+  } = {},
 ): Promise<{ expiresAt: number; url: string }> {
+  const orgId = input.organizationId ?? organizationId ?? null;
+
   return withTransaction(async (tx) => {
     const envelope = await queryOne<{
       delivery: string | null;
@@ -55,9 +64,11 @@ export async function issueManualSigningLink(
       tx,
       `select status, delivery, expires_at as "expiresAt"
        from envelopes
-       where id = $1 and user_id = $2
+       where id = $1
+         and user_id = $2
+         and ($3::text is null or organization_id = $3)
        for no key update`,
-      [input.envelopeId, input.actor.id],
+      [input.envelopeId, input.actor.id, orgId],
     );
 
     if (!envelope) {

@@ -48,7 +48,13 @@ type SignupShellProps = {
   sso?: SsoOption | null;
 };
 
-type Values = { email: string; name: string; password: string; token: string };
+type Values = {
+  email: string;
+  name: string;
+  organizationName: string;
+  password: string;
+  token: string;
+};
 type Errors = Partial<Record<keyof Values, string>>;
 
 export function SignupShell({
@@ -83,6 +89,7 @@ export function SignupShell({
       if (registration.tokenAccepted) {
         return (
           <SignupForm
+            createsOrganization={false}
             emailConnected={emailConnected}
             firstOwner
             oauthProviders={oauthProviders}
@@ -128,24 +135,33 @@ export function SignupShell({
         </AuthCard>
       );
     case "first-owner":
-    case "standard":
+    case "standard": {
+      const createsOrganization =
+        registration.view === "standard" &&
+        registration.createsOrganization === true;
+
       return (
         <SignupForm
+          createsOrganization={createsOrganization}
           emailConnected={emailConnected}
           firstOwner={registration.view === "first-owner"}
           oauthProviders={oauthProviders}
           ownerToken={false}
           passwordSignIn={passwordSignIn || !sso}
           signupRule={
-            registration.view === "standard" ? registration.signupRule : null
+            registration.view === "standard" && !createsOrganization
+              ? registration.signupRule
+              : null
           }
           sso={sso}
         />
       );
+    }
   }
 }
 
 function SignupForm({
+  createsOrganization,
   emailConnected,
   firstOwner: initiallyFirstOwner,
   oauthProviders,
@@ -154,6 +170,7 @@ function SignupForm({
   signupRule,
   sso,
 }: {
+  createsOrganization: boolean;
   emailConnected: boolean;
   firstOwner: boolean;
   oauthProviders: OAuthProviders | null;
@@ -168,6 +185,7 @@ function SignupForm({
   const [values, setValues] = useState<Values>({
     email: "",
     name: "",
+    organizationName: "",
     password: "",
     token: "",
   });
@@ -197,6 +215,10 @@ function SignupForm({
 
     if (ownerToken && firstOwner && input.token.length === 0) {
       next.token = "Enter the owner setup token";
+    }
+
+    if (createsOrganization && input.organizationName.length > 120) {
+      next.organizationName = "Organisation name must be 120 characters or fewer";
     }
 
     if (result.success) {
@@ -297,12 +319,18 @@ function SignupForm({
   }
 
   async function signUpStandard(input: Values) {
-    const result = await authClient.signUp.email({
+    const signUpPayload = {
       callbackURL: `${window.location.origin}/verify-email`,
       email: input.email,
       name: input.name,
       password: input.password,
-    });
+      ...(createsOrganization && input.organizationName.length > 0
+        ? { organizationName: input.organizationName }
+        : {}),
+    };
+    const result = await authClient.signUp.email(
+      signUpPayload as Parameters<typeof authClient.signUp.email>[0],
+    );
 
     if (!result.error) {
       setSentTo(input.email);
@@ -335,6 +363,7 @@ function SignupForm({
     const input: Values = {
       email: values.email.trim(),
       name: values.name.trim(),
+      organizationName: values.organizationName.trim(),
       password: values.password,
       token: values.token.trim(),
     };
@@ -453,7 +482,21 @@ function SignupForm({
             onChange={update("password")}
             value={values.password}
           />
-          {ownerToken && firstOwner ? (
+          {createsOrganization && !firstOwner ? (
+            <TextField
+              autoComplete="organization"
+              disabled={busy}
+              error={errors.organizationName}
+              hint="Leave blank and we'll name your workspace after you."
+              id="organizationName"
+              label="Organisation name (optional)"
+              name="organizationName"
+              onChange={update("organizationName")}
+              placeholder="e.g. Acme Ltd"
+              value={values.organizationName}
+            />
+          ) : null}
+          {!createsOrganization && ownerToken && firstOwner ? (
             <TextField
               autoComplete="off"
               disabled={busy}

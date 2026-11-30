@@ -15,6 +15,10 @@ import {
   replaceDraftEnvelopeFields,
   replaceDraftEnvelopeSigners,
 } from "../envelopes.ts";
+import {
+  getDefaultInstallOrganizationId,
+  getPrimaryOrganizationIdForUser,
+} from "../organizations.ts";
 import { emailSchema, nameSchema } from "../schemas/common.ts";
 import {
   createStorageService,
@@ -105,17 +109,36 @@ function toDocument(row: BuilderDocumentRow): BuilderDocument {
   };
 }
 
+async function resolveBuilderOrgId(
+  userId: string,
+  organizationId: string | undefined,
+  database: DbExecutor,
+): Promise<string> {
+  const resolved =
+    organizationId ??
+    (await getPrimaryOrganizationIdForUser(userId, database)) ??
+    (await getDefaultInstallOrganizationId(database));
+
+  if (!resolved) {
+    throw new BuilderDocumentError("No organisation found.", 400);
+  }
+
+  return resolved;
+}
+
 export async function listBuilderDocuments(
   userId: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<BuilderDocumentSummary[]> {
+  const orgId = await resolveBuilderOrgId(userId, organizationId, database);
   const rows = await queryMany<BuilderDocumentRow>(
     database,
     `${SELECT_DOCUMENT}
-      WHERE d.user_id = $1
+      WHERE d.user_id = $1 AND d.organization_id = $2
       ORDER BY d.updated_at DESC, d.id
       LIMIT 500`,
-    [userId],
+    [userId, orgId],
   );
 
   return rows.map((row) => {
@@ -136,11 +159,13 @@ export async function getBuilderDocument(
   userId: string,
   documentId: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<BuilderDocument | null> {
+  const orgId = await resolveBuilderOrgId(userId, organizationId, database);
   const row = await queryOne<BuilderDocumentRow>(
     database,
-    `${SELECT_DOCUMENT} WHERE d.id = $1 AND d.user_id = $2`,
-    [documentId, userId],
+    `${SELECT_DOCUMENT} WHERE d.id = $1 AND d.user_id = $2 AND d.organization_id = $3`,
+    [documentId, userId, orgId],
   );
 
   return row ? toDocument(row) : null;
@@ -150,8 +175,14 @@ async function requireDocument(
   userId: string,
   documentId: string,
   database: DbExecutor,
+  organizationId: string,
 ): Promise<BuilderDocument> {
-  const document = await getBuilderDocument(userId, documentId, database);
+  const document = await getBuilderDocument(
+    userId,
+    documentId,
+    database,
+    organizationId,
+  );
 
   if (!document) {
     throw new BuilderDocumentError("Document not found.", 404);
@@ -180,8 +211,10 @@ export async function createBuilderDocument(
   userId: string,
   input: unknown,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<{ id: string }> {
   const parsed = createBuilderDocumentSchema.parse(input);
+  const orgId = await resolveBuilderOrgId(userId, organizationId, database);
   let title = "Untitled document";
   let content: BuilderContent = emptyBuilderContent();
   let isTemplate = false;
@@ -199,7 +232,12 @@ export async function createBuilderDocument(
     title = starter.title;
     content = builderContentSchema.parse(structuredClone(starter.content));
   } else if ("sourceId" in parsed) {
-    const source = await requireDocument(userId, parsed.sourceId, database);
+    const source = await requireDocument(
+      userId,
+      parsed.sourceId,
+      database,
+      orgId,
+    );
 
     title = parsed.asTemplate
       ? source.title
@@ -214,8 +252,8 @@ export async function createBuilderDocument(
 
   const count = await queryOne<{ count: string }>(
     database,
-    `SELECT count(*)::text AS count FROM builder_documents WHERE user_id = $1`,
-    [userId],
+    `SELECT count(*)::text AS count FROM builder_documents WHERE user_id = $1 AND organization_id = $2`,
+    [userId, orgId],
   );
 
   if (Number(count?.count ?? 0) >= MAX_BUILDER_DOCUMENTS_PER_USER) {
@@ -229,10 +267,10 @@ export async function createBuilderDocument(
 
   await database.query(
     `
-      INSERT INTO builder_documents (id, user_id, title, content, is_template)
-      VALUES ($1, $2, $3, $4::jsonb, $5)
+      INSERT INTO builder_documents (id, organization_id, user_id, title, content, is_template)
+      VALUES ($1, $2, $3, $4, $5::jsonb, $6)
     `,
-    [id, userId, title, JSON.stringify(content), isTemplate],
+    [id, orgId, userId, title, JSON.stringify(content), isTemplate],
   );
 
   return { id };
@@ -252,8 +290,10 @@ export async function saveBuilderDocument(
   documentId: string,
   input: unknown,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<{ revision: number; updatedAt: number }> {
   const parsed = saveBuilderDocumentSchema.parse(input);
+  const orgId = await resolveBuilderOrgId(userId, organizationId, database);
   const row = await queryOne<{ revision: number; updatedAt: string }>(
     database,
     `
@@ -264,6 +304,7 @@ export async function saveBuilderDocument(
           updated_at = extract(epoch from now())::bigint
       WHERE id = $1
         AND user_id = $2
+        AND organization_id = $6
         AND ($5::integer IS NULL OR revision = $5)
       RETURNING revision, updated_at AS "updatedAt"
     `,
@@ -273,11 +314,12 @@ export async function saveBuilderDocument(
       parsed.title,
       JSON.stringify(parsed.content),
       parsed.expectedRevision ?? null,
+      orgId,
     ],
   );
 
   if (!row) {
-    await requireDocument(userId, documentId, database);
+    await requireDocument(userId, documentId, database, orgId);
 
     throw new BuilderDocumentError(STALE_DOCUMENT_MESSAGE, 409);
   }
@@ -289,10 +331,12 @@ export async function deleteBuilderDocument(
   userId: string,
   documentId: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<void> {
+  const orgId = await resolveBuilderOrgId(userId, organizationId, database);
   const result = await database.query(
-    `DELETE FROM builder_documents WHERE id = $1 AND user_id = $2`,
-    [documentId, userId],
+    `DELETE FROM builder_documents WHERE id = $1 AND user_id = $2 AND organization_id = $3`,
+    [documentId, userId, orgId],
   );
 
   if (result.rowCount === 0) {
@@ -304,8 +348,10 @@ export async function renderBuilderDocumentPdf(
   userId: string,
   documentId: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<{ pdf: Uint8Array; title: string }> {
-  const document = await requireDocument(userId, documentId, database);
+  const orgId = await resolveBuilderOrgId(userId, organizationId, database);
+  const document = await requireDocument(userId, documentId, database, orgId);
   const rendered = await renderBuilderDocument(
     document.title,
     document.content,
@@ -329,6 +375,7 @@ export const sendBuilderDocumentSchema = z.object({
 
 type SendOptions = {
   database?: DbPool;
+  organizationId?: string;
   storageService?: StorageService;
 };
 
@@ -343,11 +390,13 @@ export async function createEnvelopeFromBuilderDocument(
   input: unknown,
   {
     database = getDb(),
+    organizationId,
     storageService = createStorageService(),
   }: SendOptions = {},
 ): Promise<{ envelopeId: string; redirectPath: string }> {
   const parsed = sendBuilderDocumentSchema.parse(input);
-  const document = await requireDocument(userId, documentId, database);
+  const orgId = await resolveBuilderOrgId(userId, organizationId, database);
+  const document = await requireDocument(userId, documentId, database, orgId);
 
   if (document.isTemplate) {
     throw new BuilderDocumentError(
@@ -392,7 +441,7 @@ export async function createEnvelopeFromBuilderDocument(
       },
       title: document.title,
     },
-    { database, storageService },
+    { database, organizationId: orgId, storageService },
   );
   const envelopeId = draft.envelope.id;
 
@@ -408,6 +457,7 @@ export async function createEnvelopeFromBuilderDocument(
         }),
       },
       database,
+      orgId,
     );
     const signerIdByOrder = new Map(
       saved.signers.map((signer) => [signer.signOrder, signer.id] as const),
@@ -435,19 +485,21 @@ export async function createEnvelopeFromBuilderDocument(
         })),
       },
       database,
+      orgId,
     );
     await database.query(
       `
         UPDATE builder_documents
         SET envelope_id = $3, updated_at = extract(epoch from now())::bigint
-        WHERE id = $1 AND user_id = $2
+        WHERE id = $1 AND user_id = $2 AND organization_id = $4
       `,
-      [documentId, userId, envelopeId],
+      [documentId, userId, envelopeId, orgId],
     );
   } catch (error) {
     // Half a draft is worse than none.
     await deleteDraftEnvelope(userId, envelopeId, {
       database,
+      organizationId: orgId,
       storageService,
     }).catch(() => undefined);
     throw error;

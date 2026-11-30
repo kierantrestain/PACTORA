@@ -65,7 +65,10 @@ export async function requireApiKey(
       category: "api_key_rate_limited",
       ipAddress,
       message: "Rate limit exceeded for an API key.",
-      metadata: { apiKeyId: principal.apiKey.id },
+      metadata: {
+        apiKeyId: principal.apiKey.id,
+        organizationId: principal.organizationId,
+      },
       path: getRequestPathname(request),
       userId: principal.user.id,
     });

@@ -18,6 +18,12 @@ import {
   readOwnerProvisioningToken,
 } from "./owner-provisioning.ts";
 import { suggestSignupPolicy } from "./signup-policy.ts";
+import {
+  addOrganizationMember,
+  createOrganizationForUser,
+  deriveDefaultOrganizationName,
+  getDefaultInstallOrganizationId,
+} from "./organizations.ts";
 import { getEnv, isHostedMode, type EnvSource } from "./utils/env.ts";
 
 // First-run setup: the step that turns a deployment into someone's install.
@@ -440,10 +446,11 @@ export async function completeSetup(
 
         // The account is verified here because email cannot work before
         // setup has finished, and there is nobody else to vouch for it.
+        // The bootstrap owner is also a platform administrator.
         const promoted = await tx.query(
           `
             update public."user"
-            set role = 'admin', "emailVerified" = true, "updatedAt" = now()
+            set role = 'admin', is_platform_admin = true, "emailVerified" = true, "updatedAt" = now()
             where id = $1
           `,
           [userId],
@@ -473,6 +480,32 @@ export async function completeSetup(
           tx,
         );
 
+        const defaultOrgId = await getDefaultInstallOrganizationId(tx);
+
+        if (defaultOrgId) {
+          await addOrganizationMember(
+            { organizationId: defaultOrgId, role: "owner", userId },
+            tx,
+          );
+        } else {
+          await createOrganizationForUser(
+            {
+              allowedEmailDomains: [...signupPolicy.allowedEmailDomains],
+              env,
+              invitationAllowedDomains: [...signupPolicy.allowedEmailDomains],
+              isDefaultInstall: true,
+              licenseModel: "perpetual",
+              name:
+                base.organizationName?.trim() ||
+                deriveDefaultOrganizationName(account.fullName, email),
+              ownerUserId: userId,
+              planTier: "perpetual",
+              signupMode: signupPolicy.signupMode,
+            },
+            tx,
+          );
+        }
+
         return { email, mode: "create" as const, userId };
       }
 
@@ -499,7 +532,7 @@ export async function completeSetup(
       }
 
       const promoted = await tx.query(
-        `update public."user" set role = 'admin', "updatedAt" = now() where id = $1`,
+        `update public."user" set role = 'admin', is_platform_admin = true, "updatedAt" = now() where id = $1`,
         [sessionUser.id],
       );
 
@@ -520,6 +553,33 @@ export async function completeSetup(
         },
         tx,
       );
+
+      const defaultOrgId = await getDefaultInstallOrganizationId(tx);
+
+      if (defaultOrgId) {
+        await addOrganizationMember(
+          { organizationId: defaultOrgId, role: "owner", userId: sessionUser.id },
+          tx,
+        );
+      } else {
+        await createOrganizationForUser(
+          {
+            allowedEmailDomains: stored?.allowedEmailDomains ?? [],
+            env,
+            invitationAllowedDomains: stored?.allowedEmailDomains ?? [],
+            isDefaultInstall: true,
+            licenseModel: "perpetual",
+            name:
+              base.organizationName?.trim() ||
+              stored?.organizationName?.trim() ||
+              deriveDefaultOrganizationName("", sessionUser.email),
+            ownerUserId: sessionUser.id,
+            planTier: "perpetual",
+            signupMode: stored?.signupMode ?? "open",
+          },
+          tx,
+        );
+      }
 
       return {
         email: sessionUser.email,

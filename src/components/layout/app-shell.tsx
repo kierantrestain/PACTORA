@@ -1,14 +1,29 @@
 "use client";
 
+import { CheckIcon, PlusIcon } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useState, type ComponentProps, type ReactNode } from "react";
+import {
+  useState,
+  type ComponentProps,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 
 import { Brand } from "@/components/layout/brand";
 import {
   primaryNavItems,
   type ShellNavItem,
 } from "@/components/layout/nav-items";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -17,12 +32,24 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { authClient } from "@/lib/auth/client";
 import { cn } from "@/lib/cn";
 import { getInitials } from "@/lib/initials";
+import type { OrganizationRole } from "@/lib/organizations";
+
+export type AppShellOrganization = {
+  id: string;
+  name: string;
+  role: OrganizationRole;
+  slug?: string;
+};
 
 type AppShellProps = {
+  activeOrganization?: AppShellOrganization | null;
   children: ReactNode;
+  organizations?: AppShellOrganization[];
   /** Shown to the administrator until email can reach signers. */
   showEmailSetupNotice?: boolean;
   user: {
@@ -40,14 +67,32 @@ type ShellSection =
   | "templates"
   | "workspace";
 
+function formatOrganizationRole(role: OrganizationRole): string {
+  switch (role) {
+    case "owner":
+      return "Owner";
+    case "admin":
+      return "Admin";
+    case "member":
+      return "Member";
+  }
+}
+
 export function AppShell({
+  activeOrganization = null,
   children,
+  organizations = [],
   showEmailSetupNotice = false,
   user,
 }: AppShellProps) {
   const pathname = usePathname() ?? "/dashboard";
   const router = useRouter();
   const [isSigningOut, setIsSigningOut] = useState(false);
+  const [switchingOrgId, setSwitchingOrgId] = useState<string | null>(null);
+  const [createDialogOpen, setCreateDialogOpen] = useState(false);
+  const [newOrgName, setNewOrgName] = useState("");
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [isCreatingOrg, setIsCreatingOrg] = useState(false);
   const currentSection = resolveSection(pathname);
   const initials = getInitials(user.name, { max: 2 }) || "SU";
 
@@ -68,6 +113,85 @@ export function AppShell({
 
     if (result.error) {
       setIsSigningOut(false);
+    }
+  }
+
+  async function handleSwitchOrganization(organizationId: string) {
+    if (switchingOrgId || organizationId === activeOrganization?.id) {
+      return;
+    }
+
+    setSwitchingOrgId(organizationId);
+
+    try {
+      const response = await fetch("/api/organizations/switch", {
+        body: JSON.stringify({ organizationId }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      });
+
+      if (response.ok) {
+        router.refresh();
+        window.location.assign("/dashboard");
+        return;
+      }
+    } catch {
+      // Fall through to reset state.
+    }
+
+    setSwitchingOrgId(null);
+  }
+
+  async function handleCreateOrganization(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+
+    if (isCreatingOrg) {
+      return;
+    }
+
+    const trimmed = newOrgName.trim();
+
+    if (trimmed.length === 0) {
+      setCreateError("Enter an organisation name.");
+      return;
+    }
+
+    if (trimmed.length > 120) {
+      setCreateError("Organisation name must be 120 characters or fewer.");
+      return;
+    }
+
+    setIsCreatingOrg(true);
+    setCreateError(null);
+
+    try {
+      const response = await fetch("/api/organizations", {
+        body: JSON.stringify({ name: trimmed }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      });
+      const payload = (await response.json().catch(() => null)) as {
+        error?: string;
+        message?: string;
+      } | null;
+
+      if (!response.ok) {
+        setCreateError(
+          payload?.error ??
+            payload?.message ??
+            "Could not create organisation. Please try again.",
+        );
+        setIsCreatingOrg(false);
+        return;
+      }
+
+      setCreateDialogOpen(false);
+      setNewOrgName("");
+      router.refresh();
+      window.location.assign("/dashboard");
+    } catch {
+      setCreateError("Could not create organisation. Please try again.");
+      setIsCreatingOrg(false);
     }
   }
 
@@ -101,7 +225,7 @@ export function AppShell({
                 {initials}
               </button>
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-64">
+            <DropdownMenuContent align="end" className="w-72">
               <DropdownMenuLabel className="px-3 py-2">
                 <p className="truncate text-sm font-bold text-(--fg)">
                   {user.name}
@@ -109,7 +233,79 @@ export function AppShell({
                 <p className="mt-0.5 truncate text-xs font-normal text-(--tertiary)">
                   {user.email}
                 </p>
+                {activeOrganization ? (
+                  <div className="mt-2 flex items-center justify-between gap-2 rounded-lg bg-(--surface) px-2.5 py-1.5">
+                    <span className="truncate text-xs font-semibold text-(--fg)">
+                      {activeOrganization.name}
+                    </span>
+                    <span className="shrink-0 rounded-full bg-(--surface-strong) px-2 py-0.5 text-[0.6875rem] font-bold text-(--secondary)">
+                      {formatOrganizationRole(activeOrganization.role)}
+                    </span>
+                  </div>
+                ) : null}
               </DropdownMenuLabel>
+
+              {organizations.length > 0 ? (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuLabel className="px-3 py-1.5 text-[0.6875rem] font-bold tracking-[0.06em] text-(--tertiary) uppercase">
+                    Switch organisation
+                  </DropdownMenuLabel>
+                  {organizations.map((org) => {
+                    const isCurrent = org.id === activeOrganization?.id;
+                    const isBusy = switchingOrgId === org.id;
+
+                    return (
+                      <DropdownMenuItem
+                        disabled={isCurrent || switchingOrgId !== null}
+                        key={org.id}
+                        onSelect={(
+                          event: ComponentProps<
+                            typeof DropdownMenuItem
+                          >["onSelect"] extends
+                            | ((event: infer T) => void)
+                            | undefined
+                            ? T
+                            : never,
+                        ) => {
+                          event.preventDefault();
+                          void handleSwitchOrganization(org.id);
+                        }}
+                      >
+                        <span className="flex min-w-0 flex-1 items-center justify-between gap-2">
+                          <span className="truncate font-semibold">
+                            {isBusy ? `Switching to ${org.name}…` : org.name}
+                          </span>
+                          <span className="flex shrink-0 items-center gap-1.5 text-xs text-(--tertiary)">
+                            <span>{formatOrganizationRole(org.role)}</span>
+                            {isCurrent ? (
+                              <CheckIcon className="size-3.5 text-(--accent-ink)" />
+                            ) : null}
+                          </span>
+                        </span>
+                      </DropdownMenuItem>
+                    );
+                  })}
+                  <DropdownMenuItem
+                    onSelect={(
+                      event: ComponentProps<
+                        typeof DropdownMenuItem
+                      >["onSelect"] extends ((event: infer T) => void) | undefined
+                        ? T
+                        : never,
+                    ) => {
+                      event.preventDefault();
+                      setCreateError(null);
+                      setNewOrgName("");
+                      setCreateDialogOpen(true);
+                    }}
+                  >
+                    <PlusIcon className="size-4 text-(--secondary)" />
+                    <span>Create organisation</span>
+                  </DropdownMenuItem>
+                </>
+              ) : null}
+
               <DropdownMenuSeparator />
               <DropdownMenuItem asChild>
                 <Link href="/settings">Settings</Link>
@@ -147,6 +343,60 @@ export function AppShell({
           </nav>
         </div>
       </header>
+
+      <Dialog onOpenChange={setCreateDialogOpen} open={createDialogOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Create organisation</DialogTitle>
+            <DialogDescription>
+              Create a separate workspace with its own documents, templates,
+              branding, and team members.
+            </DialogDescription>
+          </DialogHeader>
+          <form className="space-y-4" onSubmit={handleCreateOrganization}>
+            <div className="grid gap-2">
+              <Label htmlFor="create-organization-name">
+                Organisation name
+              </Label>
+              <Input
+                autoComplete="organization"
+                autoFocus
+                disabled={isCreatingOrg}
+                id="create-organization-name"
+                maxLength={120}
+                name="name"
+                onChange={(event) => {
+                  setNewOrgName(event.target.value);
+                  setCreateError(null);
+                }}
+                placeholder="e.g. Acme Ltd"
+                value={newOrgName}
+              />
+              {createError ? (
+                <p
+                  className="text-[0.8125rem] font-semibold text-(--danger)"
+                  role="alert"
+                >
+                  {createError}
+                </p>
+              ) : null}
+            </div>
+            <DialogFooter>
+              <Button
+                disabled={isCreatingOrg}
+                onClick={() => setCreateDialogOpen(false)}
+                type="button"
+                variant="outline"
+              >
+                Cancel
+              </Button>
+              <Button disabled={isCreatingOrg} type="submit">
+                {isCreatingOrg ? "Creating…" : "Create organisation"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
 
       <main className="flex-1 pb-14 pt-2 sm:pt-4">
         <div className="page-width">

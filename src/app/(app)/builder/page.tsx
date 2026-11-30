@@ -1,5 +1,5 @@
 import { BuilderLibraryShell } from "@/components/builder/builder-library-shell";
-import { getAuthSession } from "@/lib/auth/server";
+import { getTenantSession } from "@/lib/auth/tenant";
 import { getDb } from "@/lib/db/connection";
 import { starterDocuments } from "@/lib/document-builder/library";
 import {
@@ -12,10 +12,14 @@ export default async function BuilderPage() {
   let initialState: "error" | undefined;
 
   try {
-    const session = await getAuthSession();
+    const tenant = await getTenantSession();
 
-    documents = session
-      ? await listBuilderDocuments(session.user.id, getDb())
+    documents = tenant
+      ? await listBuilderDocuments(
+          tenant.user.id,
+          getDb(),
+          tenant.organizationId,
+        )
       : [];
   } catch {
     initialState = "error";

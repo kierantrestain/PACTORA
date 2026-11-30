@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 
-import { requireAdminSession } from "@/lib/auth/admin";
+import { requirePlatformAdminSession } from "@/lib/auth/admin";
 import { logRouteError } from "@/lib/security/logging";
 import {
   applyRateLimit,
@@ -15,7 +15,7 @@ import { checkForUpdate, getUpdateStatus } from "@/lib/software-update";
 
 /** Asks GitHub for the latest release (answer cached on the server). */
 export async function POST(request: Request) {
-  const sessionResult = await requireAdminSession(request);
+  const sessionResult = await requirePlatformAdminSession(request);
 
   if (sessionResult instanceof Response) {
     return sessionResult;

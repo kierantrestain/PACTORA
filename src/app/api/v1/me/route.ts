@@ -39,6 +39,7 @@ async function answer(request: Request) {
         name: principal.apiKey.name,
         scope: principal.apiKey.scope,
       },
+      organizationId: principal.organizationId,
       user: {
         email: principal.user.email,
         id: principal.user.id,

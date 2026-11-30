@@ -7,11 +7,15 @@ import {
   withTransaction,
   type DbPool,
 } from "../db/connection.ts";
+import {
+  getDefaultInstallOrganizationId,
+  getPrimaryOrganizationIdForUser,
+} from "../organizations.ts";
 import { extractEmailAddress } from "../services/email-addresses.ts";
 import { type EmailAddresses } from "../services/email-addresses.ts";
 import { ServiceConfigurationError } from "../services/service-config.ts";
 import { type EmailTemplateKind } from "../types/domain.ts";
-import { readEnv, type EnvSource } from "../utils/env.ts";
+import { isMultiTenantHosted, readEnv, type EnvSource } from "../utils/env.ts";
 import {
   loadAccount,
   loadDefaultAccount,
@@ -75,12 +79,16 @@ import {
 //    the caller is still told the message did not go out. Nothing failed
 //    or unverified is ever reported as sent.
 
-export const PLATFORM_TEMPLATES: ReadonlySet<EmailTemplateKind> = new Set([
+export const PLATFORM_AUTH_TEMPLATES: ReadonlySet<EmailTemplateKind> = new Set([
   "account_closure_request",
   "change_email_confirmation",
   "contact_form",
   "email_verification",
   "password_reset",
+]);
+
+export const PLATFORM_TEMPLATES: ReadonlySet<EmailTemplateKind> = new Set([
+  ...PLATFORM_AUTH_TEMPLATES,
   "signing_lock_alert",
   "workspace_invitation",
 ]);
@@ -167,10 +175,14 @@ export class EmailDeliveryInProgressError extends Error {
 export type EngineOptions = {
   database?: DbPool;
   env?: EnvSource;
-  /** Where the operator's own sender address and support address come from. */
-  resolveAddresses: () => Promise<EmailAddresses>;
+  /** Where the operator's or organisation's sender and support addresses come from. */
+  resolveAddresses: (
+    organizationId?: string | null,
+  ) => Promise<EmailAddresses>;
   /** Organisation name, used as the display name of a mailbox without one. */
-  resolveOrganizationName?: () => Promise<string | null>;
+  resolveOrganizationName?: (
+    organizationId?: string | null,
+  ) => Promise<string | null>;
   oauth?: OAuthOptions;
   smtp?: SmtpTransportOptions;
   /** Replaced in tests. */
@@ -190,6 +202,7 @@ type DeliveryRow = {
   encryptedPayload: string | null;
   id: string;
   lockedUntil: number | null;
+  organizationId: string | null;
   providerMessageId: string | null;
   status: DeliveryStatus;
 };
@@ -295,6 +308,58 @@ async function senderOf(
   return row?.userId ?? null;
 }
 
+async function organizationOf(
+  message: TransactionalEmailMessage,
+  database: DbPool,
+): Promise<string | null> {
+  if (PLATFORM_AUTH_TEMPLATES.has(message.template)) {
+    return null;
+  }
+
+  if (message.organizationId) {
+    return message.organizationId;
+  }
+
+  if (message.envelopeId) {
+    const row = await queryOne<{ organizationId: string }>(
+      database,
+      `SELECT organization_id AS "organizationId" FROM envelopes WHERE id = $1`,
+      [message.envelopeId],
+    );
+
+    if (row?.organizationId) {
+      return row.organizationId;
+    }
+  }
+
+  if (message.accountId) {
+    const row = await queryOne<{ organizationId: string }>(
+      database,
+      `SELECT organization_id AS "organizationId" FROM email_accounts WHERE id = $1`,
+      [message.accountId],
+    );
+
+    if (row?.organizationId) {
+      return row.organizationId;
+    }
+  }
+
+  const senderUserId = await senderOf(message, database);
+
+  if (senderUserId) {
+    const primary = await getPrimaryOrganizationIdForUser(
+      senderUserId,
+      database,
+    );
+
+    if (primary) {
+      return primary;
+    }
+  }
+
+  return getDefaultInstallOrganizationId(database);
+}
+
 function accountTransport(
   account: EmailAccountRecord,
   options: EngineOptions,
@@ -353,6 +418,7 @@ async function accountRoute(
   account: EmailAccountRecord,
   message: TransactionalEmailMessage,
   options: EngineOptions,
+  organizationId: string | null,
 ): Promise<Route> {
   if (account.status === "needs_reconnect") {
     throw new EmailTransportError(
@@ -362,8 +428,8 @@ async function accountRoute(
   }
 
   const [addresses, organizationName] = await Promise.all([
-    options.resolveAddresses(),
-    options.resolveOrganizationName?.() ?? Promise.resolve(null),
+    options.resolveAddresses(organizationId),
+    options.resolveOrganizationName?.(organizationId) ?? Promise.resolve(null),
   ]);
 
   return {
@@ -383,10 +449,11 @@ async function accountRoute(
 async function environmentRoute(
   message: TransactionalEmailMessage,
   options: EngineOptions,
+  organizationId: string | null,
 ): Promise<Route | null> {
   const env = options.env ?? process.env;
   const driver = readEnv(env, "EMAIL_DRIVER")?.toLowerCase();
-  const addresses = await options.resolveAddresses();
+  const addresses = await options.resolveAddresses(organizationId);
   const from = parseMailbox(addresses.senderAddress);
   const replyTo = message.replyTo ?? addresses.supportAddress ?? null;
 
@@ -443,16 +510,30 @@ async function environmentRoute(
 export async function resolveRoute(
   message: TransactionalEmailMessage,
   options: EngineOptions,
+  resolvedOrganizationId?: string | null,
 ): Promise<Route> {
+  const env = options.env ?? process.env;
   const database = options.database ?? getDb();
   const stream = streamFor(message.template);
+  const isPlatformAuth = PLATFORM_AUTH_TEMPLATES.has(message.template);
+  const organizationId = isPlatformAuth
+    ? null
+    : resolvedOrganizationId !== undefined
+      ? resolvedOrganizationId
+      : await organizationOf(message, database);
   const senderUserId = await senderOf(message, database);
 
-  // An explicit mailbox (a test email): only one the person may use.
+  // An explicit mailbox (a test email): only one the person may use in this org.
   if (message.accountId) {
-    const account = senderUserId
-      ? await loadUsableAccount(senderUserId, message.accountId, database)
-      : null;
+    const account =
+      senderUserId && organizationId
+        ? await loadUsableAccount(
+            senderUserId,
+            message.accountId,
+            database,
+            organizationId,
+          )
+        : null;
 
     if (!account) {
       throw new EmailTransportError(
@@ -461,44 +542,84 @@ export async function resolveRoute(
       );
     }
 
-    return accountRoute(account, message, options);
+    return accountRoute(account, message, options, organizationId);
   }
 
-  if (stream === "agreement" && senderUserId) {
-    const preferredId = await getPreferredAccountId(senderUserId, database);
+  if (stream === "agreement" && senderUserId && organizationId) {
+    const preferredId = await getPreferredAccountId(
+      senderUserId,
+      database,
+      organizationId,
+    );
 
     if (preferredId) {
-      const preferred = await loadAccount(preferredId, database);
+      const preferred = await loadAccount(preferredId, database, organizationId);
 
       if (preferred) {
-        return accountRoute(preferred, message, options);
+        return accountRoute(preferred, message, options, organizationId);
       }
     }
 
-    const organizationDefault = await loadDefaultAccount(database);
+    const organizationDefault = await loadDefaultAccount(
+      database,
+      organizationId,
+    );
 
     if (
       organizationDefault &&
-      (await loadUsableAccount(senderUserId, organizationDefault.id, database))
+      (await loadUsableAccount(
+        senderUserId,
+        organizationDefault.id,
+        database,
+        organizationId,
+      ))
     ) {
-      return accountRoute(organizationDefault, message, options);
+      return accountRoute(organizationDefault, message, options, organizationId);
     }
   }
 
-  const fromEnvironment = await environmentRoute(message, options);
+  const fromEnvironment = await environmentRoute(
+    message,
+    options,
+    organizationId,
+  );
 
   if (fromEnvironment) {
     return fromEnvironment;
   }
 
-  // Platform mail with no operator configuration goes through the
-  // organisation's default mailbox: the administrator connected it for
-  // the workspace, and these messages are the workspace's own.
+  // Platform auth mail in multi-tenant hosted mode NEVER falls back to any
+  // customer organisation's connected mailbox. In single-tenant self-hosted
+  // mode, or for org-scoped workspace_invitation / signing_lock_alert mail,
+  // route ONLY through that specific organisation's default mailbox.
   if (stream === "platform") {
-    const organizationDefault = await loadDefaultAccount(database);
+    if (isPlatformAuth) {
+      if (!isMultiTenantHosted(env)) {
+        const organizationDefault = await loadDefaultAccount(database);
 
-    if (organizationDefault) {
-      return accountRoute(organizationDefault, message, options);
+        if (organizationDefault) {
+          return accountRoute(
+            organizationDefault,
+            message,
+            options,
+            organizationDefault.organizationId,
+          );
+        }
+      }
+    } else if (organizationId) {
+      const organizationDefault = await loadDefaultAccount(
+        database,
+        organizationId,
+      );
+
+      if (organizationDefault) {
+        return accountRoute(
+          organizationDefault,
+          message,
+          options,
+          organizationId,
+        );
+      }
     }
   }
 
@@ -514,12 +635,17 @@ export async function resolveRoute(
 export async function applyCustomWording(
   message: TransactionalEmailMessage,
   database: DbPool,
+  organizationId?: string | null,
 ): Promise<TransactionalEmailMessage> {
   if (!message.customization || !isEditableTemplateKind(message.template)) {
     return message;
   }
 
-  const copy = await getTemplateCopy(message.template, database);
+  const copy = await getTemplateCopy(
+    message.template,
+    database,
+    organizationId,
+  );
 
   if (!copy) {
     return message;
@@ -546,6 +672,7 @@ export async function applyCustomWording(
 
 const DELIVERY_COLUMNS = `
   id,
+  organization_id AS "organizationId",
   status,
   attempts,
   locked_until AS "lockedUntil",
@@ -562,21 +689,25 @@ async function claimDelivery(
   idempotencyKey: string | null,
   options: EngineOptions,
 ): Promise<
-  { deliveryId: string; attempts: number } | { duplicate: EmailDeliveryResult }
+  | { attempts: number; deliveryId: string; organizationId: string | null }
+  | { duplicate: EmailDeliveryResult }
 > {
   const database = options.database ?? getDb();
   const timestamp = currentTime(options);
   const senderUserId = await senderOf(message, database).catch(() => null);
+  const organizationId = await organizationOf(message, database).catch(
+    () => null,
+  );
   const id = randomUUID();
   const inserted = await queryOne<{ id: string }>(
     database,
     `
       INSERT INTO email_deliveries (
-        id, idempotency_key, stream, template, to_address, subject,
-        envelope_id, sender_user_id, status, attempts, locked_until,
+        id, idempotency_key, organization_id, stream, template, to_address,
+        subject, envelope_id, sender_user_id, status, attempts, locked_until,
         created_at, updated_at
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'sending', 0, $9, $10, $10)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'sending', 0, $10, $11, $11)
       ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL
       DO NOTHING
       RETURNING id
@@ -584,6 +715,7 @@ async function claimDelivery(
     [
       id,
       idempotencyKey,
+      organizationId,
       streamFor(message.template),
       message.template,
       message.to.slice(0, 320),
@@ -596,7 +728,7 @@ async function claimDelivery(
   );
 
   if (inserted) {
-    return { attempts: 0, deliveryId: inserted.id };
+    return { attempts: 0, deliveryId: inserted.id, organizationId };
   }
 
   return withTransaction(async (tx) => {
@@ -644,7 +776,11 @@ async function claimDelivery(
       ],
     );
 
-    return { attempts: existing.attempts, deliveryId: existing.id };
+    return {
+      attempts: existing.attempts,
+      deliveryId: existing.id,
+      organizationId: existing.organizationId ?? organizationId,
+    };
   }, database);
 }
 
@@ -809,12 +945,13 @@ async function attempt(
   retry: boolean,
   idempotencyKey: string | null,
   options: EngineOptions,
+  organizationId: string | null,
 ): Promise<EmailDeliveryResult> {
   let route: Route | null = null;
   const attempts = previousAttempts + 1;
 
   try {
-    route = await resolveRoute(message, options);
+    route = await resolveRoute(message, options, organizationId);
 
     if (route.account?.dailyLimit) {
       const database = options.database ?? getDb();
@@ -843,6 +980,7 @@ async function attempt(
     const worded = await applyCustomWording(
       message,
       options.database ?? getDb(),
+      organizationId,
     );
     const outgoing: OutgoingMessage = {
       attachments: message.attachments ?? [],
@@ -927,6 +1065,7 @@ export async function deliver(
     retry,
     idempotencyKey,
     options,
+    claimed.organizationId,
   );
 }
 
@@ -997,6 +1136,10 @@ export async function processDueDeliveries(
     }
 
     try {
+      const deliveryOrgId = PLATFORM_AUTH_TEMPLATES.has(opened.message.template)
+        ? null
+        : (row.organizationId ?? opened.message.organizationId ?? null);
+
       await attempt(
         row.id,
         row.attempts,
@@ -1004,6 +1147,7 @@ export async function processDueDeliveries(
         opened.retry,
         row.idempotencyKey,
         options,
+        deliveryOrgId,
       );
       summary.sent += 1;
     } catch (error) {

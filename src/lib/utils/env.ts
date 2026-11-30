@@ -259,6 +259,67 @@ export function isHostedMode(env: EnvSource = process.env): boolean {
   return value === "1" || value === "true";
 }
 
+export type DeploymentModel = "hosted" | "self-hosted";
+
+/**
+ * Explicit commercial deployment model:
+ * - "hosted": multi-tenant platform supporting independent customer
+ *   organisations, open public customer registration (any valid email),
+ *   tenant-scoped administration, and per-org commercial entitlements.
+ * - "self-hosted": customer-controlled dedicated installation (e.g. Docker)
+ *   with secure initial owner provisioning and perpetual licensing.
+ */
+export function resolveDeploymentModel(
+  env: EnvSource = process.env,
+): DeploymentModel {
+  const explicit = readEnv(env, "PACTORA_DEPLOYMENT_MODE")?.toLowerCase();
+
+  if (explicit === "hosted") {
+    return "hosted";
+  }
+
+  if (
+    explicit === "self-hosted" ||
+    explicit === "self_hosted" ||
+    explicit === "selfhosted"
+  ) {
+    return "self-hosted";
+  }
+
+  const hostedLegacy = readEnv(env, "HOSTED_MODE")?.toLowerCase();
+
+  if (hostedLegacy === "1" || hostedLegacy === "true") {
+    return "hosted";
+  }
+
+  if (hostedLegacy === "0" || hostedLegacy === "false") {
+    return "self-hosted";
+  }
+
+  const accessProtected = readEnv(
+    env,
+    "PACTORA_ACCESS_PROTECTED",
+  )?.toLowerCase();
+
+  if (
+    accessProtected === "1" ||
+    accessProtected === "true" ||
+    accessProtected === "yes"
+  ) {
+    return "self-hosted";
+  }
+
+  if (readEnv(env, "VERCEL") === "1") {
+    return "hosted";
+  }
+
+  return "self-hosted";
+}
+
+export function isMultiTenantHosted(env: EnvSource = process.env): boolean {
+  return resolveDeploymentModel(env) === "hosted";
+}
+
 // Every value is optional here. Code that needs one checks it at the point of
 // use (see requireConfigValue), so a missing email setting cannot stop a page
 // that never sends email from rendering.

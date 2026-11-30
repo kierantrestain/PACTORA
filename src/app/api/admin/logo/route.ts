@@ -8,13 +8,17 @@ import {
   saveBrandLogo,
 } from "@/lib/brand-logo";
 import { buildBrandLogoPath } from "@/lib/branding";
-import { logRouteError } from "@/lib/security/logging";
-import { recordAdminActivity } from "@/lib/services/admin-activity";
+import { logRouteError, logSecurityEvent } from "@/lib/security/logging";
 import {
   applyRateLimit,
   buildRateLimitKey,
 } from "@/lib/security/route-controls";
-import { getClientIpAddress, getRequestPathname } from "@/lib/security/request";
+import {
+  getClientIpAddress,
+  getRequestPathname,
+  getRequestUserAgent,
+} from "@/lib/security/request";
+import { recordSystemAuditEvent } from "@/lib/services/system-audit";
 import { isHostedMode } from "@/lib/utils/env";
 import { readLimitedBody } from "@/lib/utils/limited-body";
 
@@ -78,17 +82,36 @@ export async function PUT(request: Request) {
       );
     }
 
-    const version = await saveBrandLogo(body);
+    const version = await saveBrandLogo(
+      body,
+      undefined,
+      undefined,
+      session.organizationId,
+    );
 
-    await recordAdminActivity({
-      event: "logo_changed",
-      metadata: { action: "replaced", version },
-      request,
-      user: session.user,
-    });
+    try {
+      await recordSystemAuditEvent({
+        actorEmail: session.user.email,
+        actorUserId: session.user.id,
+        event: "logo_changed",
+        ipAddress: getClientIpAddress(request.headers),
+        metadata: { action: "replaced", version },
+        organizationId: session.organizationId,
+        userAgent: getRequestUserAgent(request.headers),
+      });
+    } catch (auditError) {
+      logSecurityEvent("error", {
+        category: "admin_audit_failure",
+        message: 'Could not record "logo_changed" in the audit trail.',
+        metadata: {
+          error: auditError instanceof Error ? auditError.message : "unknown",
+        },
+        userId: session.user.id,
+      });
+    }
 
     return NextResponse.json(
-      { logoUrl: buildBrandLogoPath(version) },
+      { logoUrl: buildBrandLogoPath(version, session.organizationId) },
       { headers: privateNoStore },
     );
   } catch (error) {
@@ -122,13 +145,27 @@ export async function DELETE(request: Request) {
   }
 
   try {
-    await removeBrandLogo();
-    await recordAdminActivity({
-      event: "logo_changed",
-      metadata: { action: "removed" },
-      request,
-      user: session.user,
-    });
+    await removeBrandLogo(undefined, undefined, session.organizationId);
+    try {
+      await recordSystemAuditEvent({
+        actorEmail: session.user.email,
+        actorUserId: session.user.id,
+        event: "logo_changed",
+        ipAddress: getClientIpAddress(request.headers),
+        metadata: { action: "removed" },
+        organizationId: session.organizationId,
+        userAgent: getRequestUserAgent(request.headers),
+      });
+    } catch (auditError) {
+      logSecurityEvent("error", {
+        category: "admin_audit_failure",
+        message: 'Could not record "logo_changed" in the audit trail.',
+        metadata: {
+          error: auditError instanceof Error ? auditError.message : "unknown",
+        },
+        userId: session.user.id,
+      });
+    }
 
     return NextResponse.json({ logoUrl: null }, { headers: privateNoStore });
   } catch (error) {

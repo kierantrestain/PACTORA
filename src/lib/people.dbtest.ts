@@ -66,7 +66,7 @@ async function createUser({
 
 async function roleOf(userId: string) {
   const result = await database.query<{ role: string }>(
-    `select role from public."user" where id = $1`,
+    `select role from public.organization_memberships where organization_id = 'org_default' and user_id = $1`,
     [userId],
   );
 
@@ -76,6 +76,10 @@ async function roleOf(userId: string) {
 async function resetRoles() {
   await database.query(
     `update public."user" set role = 'user' where id = any($1)`,
+    [createdUsers],
+  );
+  await database.query(
+    `update public.organization_memberships set role = 'member' where organization_id = 'org_default' and user_id = any($1)`,
     [createdUsers],
   );
 }
@@ -172,42 +176,42 @@ test("an administrator can be added and removed, but never the last one", async 
 
   await assert.rejects(
     setPersonRole(first, first, "user", database),
-    refusedWith(409, /at least one administrator/),
+    refusedWith(409, /at least one owner/),
   );
-  assert.equal(await roleOf(first), "admin");
+  assert.equal(await roleOf(first), "owner");
 
   assert.equal(
-    (await setPersonRole(first, second, "admin", database)).role,
-    "admin",
+    (await setPersonRole(first, second, "owner", database)).role,
+    "owner",
   );
   assert.equal(
     (await setPersonRole(first, first, "user", database)).role,
-    "user",
+    "member",
   );
-  assert.equal(await roleOf(first), "user");
-  assert.equal(await roleOf(second), "admin");
+  assert.equal(await roleOf(first), "member");
+  assert.equal(await roleOf(second), "owner");
 
   // Asking for the role an account already has changes nothing.
   assert.equal(
-    (await setPersonRole(second, second, "admin", database)).role,
-    "admin",
+    (await setPersonRole(second, second, "owner", database)).role,
+    "owner",
   );
 
   // Having given the role up, the first account can no longer hand it out.
   await assert.rejects(
     setPersonRole(first, first, "admin", database),
-    refusedWith(403, /Only an administrator/),
+    refusedWith(403, /Only an.*administrator/),
   );
-  assert.equal(await roleOf(first), "user");
+  assert.equal(await roleOf(first), "member");
 
   const listed = await listPeople({}, database);
   const mine = listed.people.filter((person) =>
     createdUsers.includes(person.id),
   );
 
-  // Administrators come first.
+  // Owners/administrators come first.
   assert.equal(mine[0]?.id, second);
-  assert.equal(mine[0]?.role, "admin");
+  assert.equal(mine[0]?.role, "owner");
 });
 
 test("two administrators removing each other at once leaves one", async () => {
@@ -225,8 +229,8 @@ test("two administrators removing each other at once leaves one", async () => {
     "rejected",
   ]);
   assert.deepEqual([await roleOf(left), await roleOf(right)].sort(), [
-    "admin",
-    "user",
+    "member",
+    "owner",
   ]);
 });
 
@@ -258,15 +262,15 @@ test("a request already under way does not outlive its administrator's role", as
     await waitForLockWaiters(2);
     await holder.query("commit");
 
-    assert.equal((await removal).role, "user");
-    await assert.rejects(late, refusedWith(403, /Only an administrator/));
+    assert.equal((await removal).role, "member");
+    await assert.rejects(late, refusedWith(403, /Only an.*administrator/));
   } finally {
     await holder.query("rollback").catch(() => undefined);
     holder.release();
   }
 
-  assert.equal(await roleOf(removed), "user");
-  assert.equal(await roleOf(staying), "admin");
+  assert.equal(await roleOf(removed), "member");
+  assert.equal(await roleOf(staying), "owner");
 });
 
 test("a closed account's records do not go to someone whose role is being taken away", async () => {
@@ -417,7 +421,7 @@ test("an administrator whose account is closing does not count as the one that s
 
   await assert.rejects(
     setPersonRole(staying, staying, "user", database),
-    refusedWith(409, /at least one administrator/),
+    refusedWith(409, /at least one owner/),
   );
 
   const person = (await listPeople({}, database)).people.find(
@@ -563,7 +567,7 @@ test("a role change records where the administrator made it from", async () => {
     ),
     [
       { ipAddress: "203.0.113.41", to: "admin", userAgent: "people dbtest" },
-      { ipAddress: "203.0.113.41", to: "user", userAgent: "people dbtest" },
+      { ipAddress: "203.0.113.41", to: "member", userAgent: "people dbtest" },
     ],
   );
 });

@@ -8,9 +8,21 @@ import {
 } from "./db/connection.ts";
 import { SIGNUDOC_NAME } from "./branding.ts";
 import { namesMatch } from "./name-match.ts";
+import {
+  getDefaultInstallOrganizationId,
+  getPrimaryOrganizationIdForUser,
+  isOrgAdminRole,
+} from "./organizations.ts";
 import { createEmailService, type EmailService } from "./services/email.ts";
 import { recordSystemAuditEvent } from "./services/system-audit.ts";
-import { getBranding, getSettings } from "./settings.ts";
+import {
+  getBranding,
+  getOrganizationBranding,
+  getOrganizationSettings,
+  getSettings,
+  readOrganizationSettings,
+  saveOrganizationSettings,
+} from "./settings.ts";
 import { type SignatureMeaning } from "./types/domain.ts";
 
 // Part 11 mode: the controls 21 CFR Part 11 asks of a system that keeps
@@ -50,8 +62,12 @@ export class Part11Error extends Error {
   }
 }
 
-/** Whether the install is in Part 11 mode right now. */
-export async function isPart11ModeOn(): Promise<boolean> {
+/** Whether Part 11 mode is on right now for this organisation (or install). */
+export async function isPart11ModeOn(organizationId?: string): Promise<boolean> {
+  if (organizationId) {
+    return (await getOrganizationSettings(organizationId)).part11Mode;
+  }
+
   return (await getSettings()).part11Mode;
 }
 
@@ -69,6 +85,14 @@ export const CURRENT_IDENTITY_VERIFIED_AT_SQL = `
   END
 `;
 
+const MEMBERSHIP_IDENTITY_VERIFIED_AT_SQL = `
+  CASE
+    WHEN m.identity_verified_name IS NOT DISTINCT FROM u.name
+      AND lower(m.identity_verified_email) = lower(u.email)
+    THEN m.identity_verified_at
+  END
+`;
+
 export type Part11SignerAccount = {
   email: string;
   emailVerified: boolean;
@@ -78,12 +102,23 @@ export type Part11SignerAccount = {
   userId: string;
 };
 
-/** The accounts these addresses belong to, keyed by lower-case address. */
+/**
+ * The member accounts these addresses belong to within the organisation,
+ * keyed by lower-case address.
+ */
 export async function findSignerAccounts(
   emails: readonly string[],
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<Map<string, Part11SignerAccount>> {
   if (emails.length === 0) {
+    return new Map();
+  }
+
+  const orgId =
+    organizationId ?? (await getDefaultInstallOrganizationId(database));
+
+  if (!orgId) {
     return new Map();
   }
 
@@ -95,12 +130,14 @@ export async function findSignerAccounts(
         u.email,
         u.name,
         u."emailVerified" AS "emailVerified",
-        ${CURRENT_IDENTITY_VERIFIED_AT_SQL} AS "identityVerifiedAt",
+        ${MEMBERSHIP_IDENTITY_VERIFIED_AT_SQL} AS "identityVerifiedAt",
         u.signing_locked_at AS "signingLockedAt"
-      FROM "user" u
-      WHERE lower(u.email) = ANY($1)
+      FROM public.organization_memberships m
+      JOIN public."user" u ON u.id = m.user_id
+      WHERE m.organization_id = $2
+        AND lower(u.email) = ANY($1)
     `,
-    [emails.map((email) => email.toLowerCase())],
+    [emails.map((email) => email.toLowerCase()), orgId],
   );
 
   return new Map(rows.map((row) => [row.email.toLowerCase(), row]));
@@ -150,18 +187,44 @@ export function describePart11SignerProblem(
 type Actor = {
   email: string;
   ipAddress?: string | null;
+  organizationId?: string;
   userAgent?: string | null;
   userId: string;
 };
 
-async function assertActorIsAdmin(actor: Actor, tx: DbExecutor) {
+async function resolvePart11OrgId(
+  userId: string,
+  organizationId: string | undefined,
+  database: DbExecutor,
+): Promise<string> {
+  const resolved =
+    organizationId ??
+    (await getPrimaryOrganizationIdForUser(userId, database)) ??
+    (await getDefaultInstallOrganizationId(database));
+
+  if (!resolved) {
+    throw new Part11Error("No organisation found.", 400);
+  }
+
+  return resolved;
+}
+
+async function assertActorIsAdmin(
+  actor: Actor,
+  organizationId: string,
+  tx: DbExecutor,
+) {
   const row = await queryOne<{ role: string }>(
     tx,
-    `SELECT role FROM "user" WHERE id = $1`,
-    [actor.userId],
+    `
+      SELECT role
+      FROM public.organization_memberships
+      WHERE organization_id = $1 AND user_id = $2
+    `,
+    [organizationId, actor.userId],
   );
 
-  if (row?.role !== "admin") {
+  if (!isOrgAdminRole(row?.role)) {
     throw new Part11Error("Only an administrator can do this.", 403);
   }
 }
@@ -176,22 +239,24 @@ type TargetRow = {
 
 async function lockTarget(
   targetUserId: string,
+  organizationId: string,
   tx: DbExecutor,
 ): Promise<TargetRow> {
   const target = await queryOne<TargetRow>(
     tx,
     `
       SELECT
-        email,
-        name,
-        "emailVerified" AS "emailVerified",
-        identity_verified_at AS "identityVerifiedAt",
-        signing_locked_at AS "signingLockedAt"
-      FROM "user"
-      WHERE id = $1
-      FOR UPDATE
+        u.email,
+        u.name,
+        u."emailVerified" AS "emailVerified",
+        m.identity_verified_at AS "identityVerifiedAt",
+        u.signing_locked_at AS "signingLockedAt"
+      FROM public.organization_memberships m
+      JOIN public."user" u ON u.id = m.user_id
+      WHERE m.organization_id = $1 AND m.user_id = $2
+      FOR UPDATE OF m, u
     `,
-    [targetUserId],
+    [organizationId, targetUserId],
   );
 
   if (!target) {
@@ -204,13 +269,14 @@ async function lockTarget(
 /**
  * Records that an administrator checked who this person is (for example
  * against an ID document or an HR record), or takes that back. The note
- * says how, and goes in the install's audit trail with the change.
+ * says how, and goes in the organisation's audit trail with the change.
  */
 export async function setIdentityVerification(
   actor: Actor,
   targetUserId: string,
   input: { note?: string | null; verified: boolean },
   database: DbPool = getDb(),
+  organizationId?: string,
 ): Promise<void> {
   const note = input.note?.trim().slice(0, 500) || null;
 
@@ -221,10 +287,16 @@ export async function setIdentityVerification(
     );
   }
 
-  await withTransaction(async (tx) => {
-    await assertActorIsAdmin(actor, tx);
+  const orgId = await resolvePart11OrgId(
+    actor.userId,
+    organizationId ?? actor.organizationId,
+    database,
+  );
 
-    const target = await lockTarget(targetUserId, tx);
+  await withTransaction(async (tx) => {
+    await assertActorIsAdmin(actor, orgId, tx);
+
+    const target = await lockTarget(targetUserId, orgId, tx);
 
     if (input.verified && !target.emailVerified) {
       throw new Part11Error(
@@ -235,6 +307,22 @@ export async function setIdentityVerification(
 
     const now = Math.floor(Date.now() / 1000);
 
+    await tx.query(
+      `
+        UPDATE public.organization_memberships
+        SET
+          identity_verified_at = $1,
+          identity_verified_by = $2,
+          identity_verification_note = $3,
+          identity_verified_name = $4,
+          identity_verified_email = $5,
+          updated_at = $6
+        WHERE organization_id = $7 AND user_id = $8
+      `,
+      input.verified
+        ? [now, actor.userId, note, target.name, target.email, now, orgId, targetUserId]
+        : [null, null, null, null, null, now, orgId, targetUserId],
+    );
     await tx.query(
       `
         UPDATE "user"
@@ -266,6 +354,7 @@ export async function setIdentityVerification(
           targetEmail: target.email,
           targetName: target.name,
         },
+        organizationId: orgId,
         targetUserId,
         userAgent: actor.userAgent ?? null,
       },
@@ -279,11 +368,18 @@ export async function unlockSigning(
   actor: Actor,
   targetUserId: string,
   database: DbPool = getDb(),
+  organizationId?: string,
 ): Promise<void> {
-  await withTransaction(async (tx) => {
-    await assertActorIsAdmin(actor, tx);
+  const orgId = await resolvePart11OrgId(
+    actor.userId,
+    organizationId ?? actor.organizationId,
+    database,
+  );
 
-    const target = await lockTarget(targetUserId, tx);
+  await withTransaction(async (tx) => {
+    await assertActorIsAdmin(actor, orgId, tx);
+
+    const target = await lockTarget(targetUserId, orgId, tx);
 
     if (target.signingLockedAt === null) {
       return;
@@ -308,6 +404,7 @@ export async function unlockSigning(
           targetEmail: target.email,
           targetName: target.name,
         },
+        organizationId: orgId,
         targetUserId,
         userAgent: actor.userAgent ?? null,
       },
@@ -357,6 +454,7 @@ export async function checkSigningCredentials(
   input: {
     email: string;
     ipAddress?: string | null;
+    organizationId?: string;
     password: string;
     /**
      * The name the signature is made in. It has to be the confirmed
@@ -370,13 +468,21 @@ export async function checkSigningCredentials(
   {
     database = getDb(),
     emailService,
+    organizationId,
     verifyPassword = defaultPasswordVerifier,
   }: {
     database?: DbPool;
     emailService?: EmailService;
+    organizationId?: string;
     verifyPassword?: PasswordVerifier;
   } = {},
 ): Promise<SigningPasswordResult> {
+  const orgId =
+    organizationId ??
+    input.organizationId ??
+    (await getPrimaryOrganizationIdForUser(input.userId, database)) ??
+    (await getDefaultInstallOrganizationId(database));
+
   const outcome = await withTransaction(async (tx) => {
     const account = await queryOne<{
       email: string;
@@ -388,24 +494,43 @@ export async function checkSigningCredentials(
       name: string;
     }>(
       tx,
-      `
-        SELECT
-          u.email,
-          u.name,
-          u.signing_failed_attempts AS "failedAttempts",
-          u.signing_locked_at AS "lockedAt",
-          u."emailVerified" AS "emailVerified",
-          ${CURRENT_IDENTITY_VERIFIED_AT_SQL} AS "identityVerifiedAt",
-          (
-            SELECT a.password FROM account a
-            WHERE a."userId" = u.id AND a."providerId" = 'credential'
-            LIMIT 1
-          ) AS hash
-        FROM "user" u
-        WHERE u.id = $1
-        FOR UPDATE OF u
-      `,
-      [input.userId],
+      orgId
+        ? `
+            SELECT
+              u.email,
+              u.name,
+              u.signing_failed_attempts AS "failedAttempts",
+              u.signing_locked_at AS "lockedAt",
+              u."emailVerified" AS "emailVerified",
+              ${MEMBERSHIP_IDENTITY_VERIFIED_AT_SQL} AS "identityVerifiedAt",
+              (
+                SELECT a.password FROM account a
+                WHERE a."userId" = u.id AND a."providerId" = 'credential'
+                LIMIT 1
+              ) AS hash
+            FROM public.organization_memberships m
+            JOIN public."user" u ON u.id = m.user_id
+            WHERE m.organization_id = $2 AND u.id = $1
+            FOR UPDATE OF u
+          `
+        : `
+            SELECT
+              u.email,
+              u.name,
+              u.signing_failed_attempts AS "failedAttempts",
+              u.signing_locked_at AS "lockedAt",
+              u."emailVerified" AS "emailVerified",
+              ${CURRENT_IDENTITY_VERIFIED_AT_SQL} AS "identityVerifiedAt",
+              (
+                SELECT a.password FROM account a
+                WHERE a."userId" = u.id AND a."providerId" = 'credential'
+                LIMIT 1
+              ) AS hash
+            FROM "user" u
+            WHERE u.id = $1
+            FOR UPDATE OF u
+          `,
+      orgId ? [input.userId, orgId] : [input.userId],
     );
 
     if (!account) {
@@ -473,6 +598,7 @@ export async function checkSigningCredentials(
         event: locked ? "signing_locked" : "reauthentication_failed",
         ipAddress: input.ipAddress ?? null,
         metadata: { failedAttempts },
+        organizationId: orgId ?? null,
         targetUserId: input.userId,
         userAgent: input.userAgent ?? null,
       },
@@ -495,7 +621,7 @@ export async function checkSigningCredentials(
   ) {
     await alertAdministrators(
       { email: outcome.account.email, name: outcome.account.name },
-      { database, emailService },
+      { database, emailService, organizationId: orgId ?? undefined },
     );
   }
 
@@ -513,21 +639,37 @@ export async function checkSigningCredentials(
   };
 }
 
-/** Tells every administrator that an account was locked for signing. */
+/** Tells every administrator of the organisation that an account was locked for signing. */
 async function alertAdministrators(
   person: { email: string; name: string },
   {
     database,
     emailService,
-  }: { database: DbExecutor; emailService?: EmailService },
+    organizationId,
+  }: {
+    database: DbExecutor;
+    emailService?: EmailService;
+    organizationId?: string;
+  },
 ): Promise<void> {
   try {
-    const admins = await queryMany<{ email: string }>(
-      database,
-      `SELECT email FROM "user" WHERE role = 'admin'`,
-    );
+    const admins = organizationId
+      ? await queryMany<{ email: string }>(
+          database,
+          `
+            SELECT u.email
+            FROM public.organization_memberships m
+            JOIN public."user" u ON u.id = m.user_id
+            WHERE m.organization_id = $1 AND m.role IN ('owner', 'admin')
+          `,
+          [organizationId],
+        )
+      : [];
     // The alert goes out even when the branding cannot be read.
-    const productName = await getBranding()
+    const productName = await (organizationId
+      ? getOrganizationBranding(organizationId, process.env, database)
+      : getBranding()
+    )
       .then((branding) => branding.productName)
       .catch(() => SIGNUDOC_NAME);
     const service = emailService ?? createEmailService();
@@ -558,7 +700,7 @@ async function alertAdministrators(
 }
 
 /**
- * Turns Part 11 mode on or off for the install. Turning it on needs the
+ * Turns Part 11 mode on or off for the organisation. Turning it on needs the
  * retention period off first, because Part 11 records are kept for as long
  * as the regulations that apply to them say, not by a timer here.
  */
@@ -566,15 +708,23 @@ export async function setPart11Mode(
   actor: Actor,
   enabled: boolean,
   database: DbPool = getDb(),
+  organizationId?: string,
 ): Promise<void> {
-  const { readStoredSettings, saveSettings } = await import("./settings.ts");
+  const orgId = await resolvePart11OrgId(
+    actor.userId,
+    organizationId ?? actor.organizationId,
+    database,
+  );
 
   await withTransaction(async (tx) => {
-    await assertActorIsAdmin(actor, tx);
-    // Settings are one row; holding it keeps two changes from crossing.
-    await tx.query(`SELECT id FROM app_settings WHERE id FOR UPDATE`);
+    await assertActorIsAdmin(actor, orgId, tx);
+    // Lock the organisation row so two changes cannot cross.
+    await tx.query(
+      `SELECT id FROM public.organizations WHERE id = $1 FOR UPDATE`,
+      [orgId],
+    );
 
-    const current = await readStoredSettings(tx);
+    const current = await readOrganizationSettings(orgId, tx);
     const wasEnabled = current?.part11Mode ?? false;
 
     if (wasEnabled === enabled) {
@@ -588,7 +738,7 @@ export async function setPart11Mode(
       );
     }
 
-    await saveSettings({ part11Mode: enabled }, tx);
+    await saveOrganizationSettings(orgId, { part11Mode: enabled }, tx);
     await recordSystemAuditEvent(
       {
         actorEmail: actor.email,
@@ -596,6 +746,7 @@ export async function setPart11Mode(
         event: "part11_mode_changed",
         ipAddress: actor.ipAddress ?? null,
         metadata: { from: wasEnabled, to: enabled },
+        organizationId: orgId,
         userAgent: actor.userAgent ?? null,
       },
       tx,

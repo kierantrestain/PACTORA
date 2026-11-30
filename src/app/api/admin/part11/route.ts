@@ -12,7 +12,7 @@ import {
   getRequestPathname,
   getRequestUserAgent,
 } from "@/lib/security/request";
-import { getSettings } from "@/lib/settings";
+import { getOrganizationSettings } from "@/lib/settings";
 
 const noStore = { "cache-control": "private, no-store" };
 
@@ -49,7 +49,7 @@ export async function PUT(request: Request) {
     );
   }
 
-  if ((await getSettings()).hosted) {
+  if ((await getOrganizationSettings(session.organizationId)).hosted) {
     return NextResponse.json(
       { error: "Part 11 mode is for self-hosted installs." },
       { headers: noStore, status: 400 },
@@ -61,14 +61,20 @@ export async function PUT(request: Request) {
       {
         email: session.user.email,
         ipAddress: getClientIpAddress(request.headers),
+        organizationId: session.organizationId,
         userAgent: getRequestUserAgent(request.headers),
         userId: session.user.id,
       },
       body.enabled,
+      undefined,
+      session.organizationId,
     );
 
     return NextResponse.json(
-      { part11Mode: (await getSettings()).part11Mode },
+      {
+        part11Mode: (await getOrganizationSettings(session.organizationId))
+          .part11Mode,
+      },
       { headers: noStore },
     );
   } catch (error) {

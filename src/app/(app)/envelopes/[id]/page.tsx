@@ -2,8 +2,7 @@ import {
   EnvelopeDetailShell,
   type EnvelopeDeletionNotice,
 } from "@/components/envelopes/envelope-detail-shell";
-import { isAdminUser } from "@/lib/auth/admin";
-import { getAuthSession } from "@/lib/auth/server";
+import { getTenantSession } from "@/lib/auth/tenant";
 import { getDb } from "@/lib/db/connection";
 import {
   formatEnvelopeOwner,
@@ -39,30 +38,45 @@ export default async function EnvelopeDetailPage({
   let scheduledDeletion: EnvelopeDeletionNotice | undefined;
 
   try {
-    const session = await getAuthSession();
-    // Its sender's, or, once sent, a teammate's or any administrator's.
-    const access = session
-      ? await resolveEnvelopeViewerAccess(session.user.id, id, getDb())
+    const tenant = await getTenantSession();
+    const database = getDb();
+    // Its sender's, or, once sent, a teammate's or any organisation administrator's.
+    const access = tenant
+      ? await resolveEnvelopeViewerAccess(
+          tenant.user.id,
+          id,
+          database,
+          tenant.organizationId,
+        )
       : null;
 
-    detailRecord = access
-      ? await getEnvelopeDetailDataForUser(access.ownerUserId, id, getDb())
-      : null;
+    detailRecord =
+      access && tenant
+        ? await getEnvelopeDetailDataForUser(
+            access.ownerUserId,
+            id,
+            database,
+            tenant.organizationId,
+          )
+        : null;
     initialState = detailRecord ? undefined : "not-found";
     ownerLabel =
       access && !access.viewerIsOwner ? formatEnvelopeOwner(access) : undefined;
-    // Only an administrator may delete a finished envelope.
+    // Only an organisation administrator may delete a finished envelope.
     canDeleteFinished =
-      detailRecord !== null &&
-      session !== null &&
-      (await isAdminUser(session.user.id, getDb()));
+      detailRecord !== null && tenant !== null && tenant.isOrgAdmin;
     // Back to everyone's envelopes for an administrator, to the team's
     // for a teammate.
     ownerListView = canDeleteFinished ? "all" : "team";
 
-    const scheduled = detailRecord
-      ? await getScheduledEnvelopeDeletion(id, getDb())
-      : null;
+    const scheduled =
+      detailRecord && tenant
+        ? await getScheduledEnvelopeDeletion(
+            id,
+            database,
+            tenant.organizationId,
+          )
+        : null;
 
     scheduledDeletion = scheduled
       ? {

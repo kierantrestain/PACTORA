@@ -57,6 +57,7 @@ type ScheduleRun = {
 type ExpiredEnvelopeRow = {
   expiresAt: number;
   id: string;
+  organizationId: string;
   ownerEmail: string;
   ownerName: string | null;
   /** "Name (email)" of each signer it was waiting on, or null. */
@@ -73,6 +74,7 @@ async function listExpiredEnvelopesToNotify(
     `
       SELECT
         e.id,
+        e.organization_id AS "organizationId",
         e.title,
         e.expires_at AS "expiresAt",
         u.email AS "ownerEmail",
@@ -176,6 +178,8 @@ function buildExpiryNotice(envelope: ExpiredEnvelopeRow) {
     : "";
 
   return {
+    envelopeId: envelope.id,
+    organizationId: envelope.organizationId,
     subject: `"${envelope.title}" expired before everyone signed`,
     template: "expiry_notice" as const,
     textBody: [
@@ -231,13 +235,22 @@ async function sendExpiryNotices({
 async function listSignersDueForReminder(
   now: number,
   database: DbPool,
-): Promise<{ envelopeId: string; signerId: string }[]> {
+): Promise<
+  { envelopeId: string; organizationId: string; signerId: string }[]
+> {
   // One row for each waiting signer who is due: signers of a step that
   // signs at the same time are each reminded on their own schedule.
-  return queryMany<{ envelopeId: string; signerId: string }>(
+  return queryMany<{
+    envelopeId: string;
+    organizationId: string;
+    signerId: string;
+  }>(
     database,
     `
-      SELECT e.id AS "envelopeId", s.id AS "signerId"
+      SELECT
+        e.id AS "envelopeId",
+        e.organization_id AS "organizationId",
+        s.id AS "signerId"
       FROM envelopes e
       JOIN signers s
         ON s.envelope_id = e.id
@@ -276,10 +289,11 @@ async function sendAutomaticReminders({
   outOfTime,
   summary,
 }: ScheduleRun): Promise<void> {
-  for (const { envelopeId, signerId } of await listSignersDueForReminder(
-    now,
-    database,
-  )) {
+  for (const {
+    envelopeId,
+    organizationId,
+    signerId,
+  } of await listSignersDueForReminder(now, database)) {
     if (outOfTime()) {
       summary.stoppedEarly = true;
       return;
@@ -290,6 +304,7 @@ async function sendAutomaticReminders({
         database,
         emailService: emailService(),
         nowUnixTimestamp: now,
+        organizationId,
         signerId,
       });
 

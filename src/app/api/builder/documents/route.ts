@@ -24,7 +24,11 @@ export async function GET(request: Request) {
 
   try {
     return NextResponse.json({
-      documents: await listBuilderDocuments(session.user.id, getDb()),
+      documents: await listBuilderDocuments(
+        session.user.id,
+        getDb(),
+        session.organizationId,
+      ),
     });
   } catch (error) {
     return builderErrorResponse(
@@ -61,6 +65,7 @@ export async function POST(request: Request) {
       session.user.id,
       (await readJson(request)) ?? {},
       getDb(),
+      session.organizationId,
     );
 
     return NextResponse.json(

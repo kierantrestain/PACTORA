@@ -72,13 +72,15 @@ async function readStreamWithLimit(
 export async function readPendingUpload({
   key,
   maxBytes = MAX_UPLOAD_SIZE_BYTES,
+  organizationId,
   storageService,
   userId,
 }: PendingUploadInput & {
   maxBytes?: number;
+  organizationId?: string;
   userId: string;
 }): Promise<Uint8Array> {
-  if (!isPendingUploadKey(key, userId)) {
+  if (!isPendingUploadKey(key, userId, organizationId)) {
     throw new PendingUploadError("Invalid upload reference.");
   }
 

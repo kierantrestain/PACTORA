@@ -13,7 +13,12 @@ export async function GET(request: Request, context: Context) {
     "read",
     "api_envelope_read_failure",
     async ({ actor }) => {
-      const envelope = await getApiEnvelope(actor.userId, id);
+      const envelope = await getApiEnvelope(
+        actor.userId,
+        id,
+        undefined,
+        actor.organizationId,
+      );
 
       return envelope
         ? apiJson(envelope)
@@ -31,7 +36,12 @@ export async function DELETE(request: Request, context: Context) {
     "write",
     "api_envelope_delete_failure",
     async ({ actor }) => {
-      const envelope = await getApiEnvelope(actor.userId, id);
+      const envelope = await getApiEnvelope(
+        actor.userId,
+        id,
+        undefined,
+        actor.organizationId,
+      );
 
       if (!envelope) {
         return apiError(404, "not_found", "Envelope not found.");
@@ -45,7 +55,9 @@ export async function DELETE(request: Request, context: Context) {
         );
       }
 
-      await deleteDraftEnvelope(actor.userId, id);
+      await deleteDraftEnvelope(actor.userId, id, {
+        organizationId: actor.organizationId,
+      });
 
       return apiJson({ deleted: true, id, object: "envelope" });
     },

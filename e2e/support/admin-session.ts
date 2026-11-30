@@ -37,6 +37,9 @@ export async function signInAsAdministrator(page: Page): Promise<string> {
     await database.query(
       `update public.app_settings set require_two_factor = false`,
     );
+    await database.query(
+      `update public.organizations set require_two_factor = false`,
+    );
     // These tests each sign in, one after another, and quick ones can fit
     // four sign-ins into Better Auth's ten-second window.
     await startSignInWindowAfresh(database);

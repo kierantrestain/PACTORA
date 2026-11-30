@@ -3,7 +3,7 @@ import {
   listAgreementsForUser,
   type AgreementListResult,
 } from "@/lib/agreements";
-import { getAuthSession } from "@/lib/auth/server";
+import { getTenantSession } from "@/lib/auth/tenant";
 import { getDb } from "@/lib/db/connection";
 import { parseAgreementListFilters } from "@/lib/schemas/agreement";
 
@@ -19,10 +19,12 @@ export default async function AgreementsPage({
   let initialState: "error" | undefined;
 
   try {
-    const session = await getAuthSession();
+    const tenant = await getTenantSession();
 
-    result = session
-      ? await listAgreementsForUser(session.user.id, filters, getDb())
+    result = tenant
+      ? await listAgreementsForUser(tenant.user.id, filters, getDb(), {
+          organizationId: tenant.organizationId,
+        })
       : undefined;
   } catch {
     initialState = "error";

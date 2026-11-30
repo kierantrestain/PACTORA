@@ -14,6 +14,7 @@ export async function POST(request: Request, context: TeamMembersRouteContext) {
   return handleTeamChange(
     request,
     "team_member_add_failure",
-    async (actor, body) => addTeamMember(actor, id, await body()),
+    async (actor, body) =>
+      addTeamMember(actor, id, await body(), undefined, actor.organizationId),
   );
 }

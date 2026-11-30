@@ -49,6 +49,7 @@ export async function POST(
   try {
     const template = await saveEnvelopeAsTemplate(session.user.id, id, body, {
       database: getDb(),
+      organizationId: session.organizationId,
     });
 
     return NextResponse.json(

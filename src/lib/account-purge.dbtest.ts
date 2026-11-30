@@ -207,7 +207,8 @@ test("once the finished envelopes are handed over, no other envelope of the acco
     database: afterStatement(
       database,
       (text, values) =>
-        text.includes("SELECT count(*)::text AS count") &&
+        (text.includes("SELECT DISTINCT organization_id") ||
+          text.includes("SELECT count(*)::text AS count")) &&
         text.includes("FROM envelopes") &&
         values[0] === leaver,
       async () => {

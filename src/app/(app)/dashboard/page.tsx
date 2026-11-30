@@ -4,8 +4,7 @@ import {
   parseDashboardView,
   type DashboardView,
 } from "@/components/dashboard/dashboard-documents-surface";
-import { isAdminUser } from "@/lib/auth/admin";
-import { getAuthSession } from "@/lib/auth/server";
+import { getTenantSession } from "@/lib/auth/tenant";
 import { getDb } from "@/lib/db/connection";
 import {
   listAllEnvelopesForAdmin,
@@ -58,7 +57,7 @@ function buildDashboardHref({
 export default async function DashboardPage({
   searchParams,
 }: DashboardPageProps) {
-  const session = await getAuthSession();
+  const tenant = await getTenantSession();
   const database = getDb();
   const params = await searchParams;
   const requestedView = parseDashboardView(firstValue(params.view));
@@ -71,21 +70,22 @@ export default async function DashboardPage({
   let result: DashboardEnvelopePage | undefined;
   let initialState: "default" | "empty" | "error" = "error";
   // Whose envelopes can be shown: one's own, one's teams' too when one is
-  // on a team, and every sent one for an administrator.
+  // on a team, and every sent one for an organisation administrator.
   let views: DashboardView[] = ["mine"];
   let view: DashboardView = "mine";
 
   try {
-    if (session) {
-      const [isAdmin, teams] = await Promise.all([
-        isAdminUser(session.user.id, database),
-        listTeamsForUser(session.user.id, database),
-      ]);
+    if (tenant) {
+      const teams = await listTeamsForUser(
+        tenant.user.id,
+        database,
+        tenant.organizationId,
+      );
 
       views = [
         "mine",
         ...(teams.length > 0 ? (["team"] as const) : []),
-        ...(isAdmin ? (["all"] as const) : []),
+        ...(tenant.isOrgAdmin ? (["all"] as const) : []),
       ];
       view = views.includes(requestedView) ? requestedView : "mine";
     }
@@ -96,13 +96,28 @@ export default async function DashboardPage({
       ...(search ? { search } : {}),
     };
 
-    result = !session
+    result = !tenant
       ? { envelopes: [], hasMore: false }
       : view === "all"
-        ? await listAllEnvelopesForAdmin(session.user.id, filters, database)
+        ? await listAllEnvelopesForAdmin(
+            tenant.user.id,
+            filters,
+            database,
+            tenant.organizationId,
+          )
         : view === "team"
-          ? await listTeamEnvelopesForUser(session.user.id, filters, database)
-          : await listEnvelopesForUser(session.user.id, filters, database);
+          ? await listTeamEnvelopesForUser(
+              tenant.user.id,
+              filters,
+              database,
+              tenant.organizationId,
+            )
+          : await listEnvelopesForUser(
+              tenant.user.id,
+              filters,
+              database,
+              tenant.organizationId,
+            );
     // Nothing at all yet, as opposed to nothing that matches or nothing
     // on this page.
     initialState =
@@ -113,8 +128,11 @@ export default async function DashboardPage({
     initialState = "error";
   }
 
-  const onboarding = session
-    ? await getOnboardingState(session.user.id, { database }).catch(() => null)
+  const onboarding = tenant
+    ? await getOnboardingState(tenant.user.id, {
+        database,
+        organizationId: tenant.organizationId,
+      }).catch(() => null)
     : null;
 
   return (

@@ -55,11 +55,12 @@ function signUp(email: string) {
 }
 
 before(async () => {
-  database = await openTestDatabase();
+  database = await openTestDatabase({ legacyFixtureCompat: false });
 });
 
 beforeEach(async () => {
   await database.query(`truncate public."user" cascade`);
+  await database.query("delete from public.organizations");
   await database.query("delete from public.app_settings");
   invalidateSettingsCache();
 });

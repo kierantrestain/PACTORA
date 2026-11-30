@@ -27,7 +27,11 @@ export function POST(request: Request, context: RouteContext) {
     }
 
     const { id } = await context.params;
-    const endpoint = await getWebhookEndpoint(id);
+    const endpoint = await getWebhookEndpoint(
+      id,
+      undefined,
+      actor.organizationId,
+    );
 
     if (!endpoint) {
       return NextResponse.json(
@@ -44,7 +48,11 @@ export function POST(request: Request, context: RouteContext) {
     }
 
     return NextResponse.json(
-      { delivery: await sendTestWebhook(id) },
+      {
+        delivery: await sendTestWebhook(id, {
+          organizationId: actor.organizationId,
+        }),
+      },
       { headers: noStore },
     );
   });

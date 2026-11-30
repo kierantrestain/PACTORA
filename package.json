@@ -1,6 +1,6 @@
 {
   "name": "pactora",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "license": "MIT",
   "private": true,
   "engines": {
@@ -14,6 +14,7 @@
     "db:stop": "docker compose down",
     "db:reset": "docker compose down -v && docker compose up -d --wait db && node db/migrate.mjs",
     "db:migrate": "node db/migrate.mjs",
+    "db:verify-v1.2": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/verify-migration-v1.2.ts",
     "auth:generate": "auth generate --config ./src/lib/auth/better-auth.config.ts",
     "typecheck": "next typegen && tsc --noEmit --incremental false",
     "lint": "eslint .",

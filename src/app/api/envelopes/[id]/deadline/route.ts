@@ -73,7 +73,7 @@ export async function POST(
         senderEmail: session.user.email,
         userAgent: getRequestUserAgent(request.headers),
       },
-      { database: getDb() },
+      { database: getDb(), organizationId: session.organizationId },
     );
 
     return NextResponse.json(result, { headers: noStore, status: 200 });

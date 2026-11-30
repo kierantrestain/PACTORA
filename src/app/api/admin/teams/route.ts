@@ -16,7 +16,7 @@ export async function GET(request: Request) {
   }
 
   try {
-    return await respondWithTeams();
+    return await respondWithTeams(sessionResult.organizationId);
   } catch (error) {
     logRouteError(error, {
       category: "team_list_failure",
@@ -36,6 +36,6 @@ export async function GET(request: Request) {
 // Makes a team: { name }. Administrators only.
 export async function POST(request: Request) {
   return handleTeamChange(request, "team_create_failure", async (actor, body) =>
-    createTeam(actor, await body()),
+    createTeam(actor, await body(), undefined, actor.organizationId),
   );
 }

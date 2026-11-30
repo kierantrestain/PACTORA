@@ -176,7 +176,13 @@ test("a template keeps the document, the fields and the order, and no one's name
 
   assert.equal(template.name, "Residential lease");
   assert.equal(
-    await fileExists(buildTemplatePdfKey({ templateId: template.id, userId })),
+    await fileExists(
+      buildTemplatePdfKey({
+        organizationId: "org_default",
+        templateId: template.id,
+        userId,
+      }),
+    ),
     true,
   );
 
@@ -373,7 +379,13 @@ test("a draft made from a template has the fields on the people named for it", a
   await deleteTemplate(userId, template.id, { database, storageService });
 
   assert.equal(
-    await fileExists(buildTemplatePdfKey({ templateId: template.id, userId })),
+    await fileExists(
+      buildTemplatePdfKey({
+        organizationId: "org_default",
+        templateId: template.id,
+        userId,
+      }),
+    ),
     false,
   );
   assert.deepEqual(await listTemplatesForUser(userId, database), []);
@@ -549,7 +561,11 @@ test("a draft that cannot be finished is not left half made", async () => {
   );
 
   await storageService.deleteObject(
-    buildTemplatePdfKey({ templateId: second.id, userId }),
+    buildTemplatePdfKey({
+      organizationId: "org_default",
+      templateId: second.id,
+      userId,
+    }),
   );
   await assert.rejects(
     createDraftFromTemplate(userId, second.id, people, options),
@@ -585,7 +601,11 @@ test("a template whose document cannot be deleted is kept, to be deleted again",
     { name: "Lease" },
     { database, storageService },
   );
-  const key = buildTemplatePdfKey({ templateId: template.id, userId });
+  const key = buildTemplatePdfKey({
+    organizationId: "org_default",
+    templateId: template.id,
+    userId,
+  });
   const storageDown: StorageService = {
     ...storageService,
     async deleteObject() {
@@ -667,9 +687,12 @@ test("saves at the same moment cannot pass the most an account may keep", async 
 
   // The save that was refused took its copy of the document back.
   const keptDocuments = (
-    await readdir(path.join(storageDir, "users", userId, "templates"), {
-      recursive: true,
-    })
+    await readdir(
+      path.join(storageDir, "orgs", "org_default", "users", userId, "templates"),
+      {
+        recursive: true,
+      },
+    )
   ).filter((entry) => entry.endsWith("original.pdf"));
 
   assert.deepEqual(keptDocuments, [path.join(stored[0]!.id, "original.pdf")]);
@@ -684,7 +707,11 @@ test("closing the account removes its templates and their documents", async () =
     { name: "Lease" },
     { database, storageService },
   );
-  const key = buildTemplatePdfKey({ templateId: template.id, userId });
+  const key = buildTemplatePdfKey({
+    organizationId: "org_default",
+    templateId: template.id,
+    userId,
+  });
 
   assert.equal(await fileExists(key), true);
 
@@ -732,7 +759,9 @@ test("a template saved while its account is being deleted leaves no document beh
     database: afterStatement(
       database,
       (text, values) =>
-        text.includes("FROM templates WHERE user_id") && values[0] === userId,
+        text.includes("FROM templates") &&
+        text.includes("WHERE user_id = $1") &&
+        values[0] === userId,
       async () => {
         save = saveEnvelopeAsTemplate(
           userId,
@@ -757,9 +786,12 @@ test("a template saved while its account is being deleted leaves no document beh
     (error: unknown) => error,
   );
   const keptDocuments = (
-    await readdir(path.join(storageDir, "users", userId, "templates"), {
-      recursive: true,
-    }).catch(() => [])
+    await readdir(
+      path.join(storageDir, "orgs", "org_default", "users", userId, "templates"),
+      {
+        recursive: true,
+      },
+    ).catch(() => [])
   ).filter((entry) => entry.endsWith("original.pdf"));
 
   assert.deepEqual(keptDocuments, []);

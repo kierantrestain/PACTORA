@@ -11,7 +11,10 @@ import {
   getRequestPathname,
   getRequestUserAgent,
 } from "@/lib/security/request";
-import { getSettings, readStoredSettings } from "@/lib/settings";
+import {
+  getOrganizationSettings,
+  readOrganizationSettings,
+} from "@/lib/settings";
 import {
   parseSessionLimit,
   SESSION_IDLE_CHOICES,
@@ -87,7 +90,7 @@ export async function PUT(request: Request) {
     );
   }
 
-  if ((await getSettings()).hosted) {
+  if ((await getOrganizationSettings(session.organizationId)).hosted) {
     return NextResponse.json(
       { error: "This setting is for self-hosted installs." },
       { headers: noStore, status: 400 },
@@ -97,21 +100,32 @@ export async function PUT(request: Request) {
   const actor = {
     email: session.user.email,
     ipAddress: getClientIpAddress(request.headers),
+    organizationId: session.organizationId,
     userAgent: getRequestUserAgent(request.headers),
     userId: session.user.id,
   };
 
   try {
     if (changesRequirement) {
-      await setTwoFactorRequirement(actor, body?.requireTwoFactor === true);
+      await setTwoFactorRequirement(
+        actor,
+        body?.requireTwoFactor === true,
+        undefined,
+        session.organizationId,
+      );
     } else {
-      await setSessionLimits(actor, {
-        sessionIdleMinutes: sessionIdleMinutes ?? null,
-        sessionMaxHours: sessionMaxHours ?? null,
-      });
+      await setSessionLimits(
+        actor,
+        {
+          sessionIdleMinutes: sessionIdleMinutes ?? null,
+          sessionMaxHours: sessionMaxHours ?? null,
+        },
+        undefined,
+        session.organizationId,
+      );
     }
 
-    const stored = await readStoredSettings();
+    const stored = await readOrganizationSettings(session.organizationId);
 
     return NextResponse.json(
       {

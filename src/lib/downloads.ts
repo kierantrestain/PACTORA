@@ -38,6 +38,7 @@ type EnvelopeRow = {
   declinedAt: number | null;
   evidenceKey: string | null;
   id: string;
+  organizationId: string;
   pageCount: number;
   sentAt: number | null;
   signedPdfKey: string | null;
@@ -197,12 +198,13 @@ function mapFieldRow(row: FieldRow): FieldRecord {
 async function getEnvelopeById(
   envelopeId: string,
   database: DbExecutor,
-): Promise<EnvelopeRecord | null> {
+): Promise<(EnvelopeRecord & { organizationId: string }) | null> {
   const row = await queryOne<EnvelopeRow>(
     database,
     `
       SELECT
         id,
+        organization_id AS "organizationId",
         user_id AS "userId",
         title,
         status,
@@ -228,19 +230,23 @@ async function getEnvelopeById(
     [envelopeId],
   );
 
-  return row ? mapEnvelopeRow(row) : null;
+  return row
+    ? { ...mapEnvelopeRow(row), organizationId: row.organizationId }
+    : null;
 }
 
 async function getEnvelopeByIdForUser(
   userId: string,
   envelopeId: string,
   database: DbExecutor,
+  organizationId?: string,
 ): Promise<EnvelopeRecord | null> {
   const row = await queryOne<EnvelopeRow>(
     database,
     `
       SELECT
         id,
+        organization_id AS "organizationId",
         user_id AS "userId",
         title,
         status,
@@ -263,8 +269,9 @@ async function getEnvelopeByIdForUser(
       FROM envelopes
       WHERE id = $1
         AND user_id = $2
+        AND ($3::text IS NULL OR organization_id = $3)
     `,
-    [envelopeId, userId],
+    [envelopeId, userId, organizationId ?? null],
   );
 
   return row ? mapEnvelopeRow(row) : null;
@@ -763,12 +770,19 @@ export async function getSenderEnvelopeDownload(
   fileType: unknown,
   {
     database = getDb(),
+    organizationId,
   }: {
     database?: DbExecutor;
+    organizationId?: string;
   } = {},
 ): Promise<EnvelopeDownloadResult> {
   const parsedFileType = downloadFileTypeSchema.parse(fileType);
-  const envelope = await getEnvelopeByIdForUser(userId, envelopeId, database);
+  const envelope = await getEnvelopeByIdForUser(
+    userId,
+    envelopeId,
+    database,
+    organizationId,
+  );
   const storageService = createStorageService();
 
   if (!envelope) {
@@ -952,6 +966,7 @@ export async function renewRecipientDownloadLinks(
     sendLinks: (input: {
       envelope: EnvelopeRecord;
       evidenceUrl: string;
+      organizationId: string;
       signedUrl: string | null;
       signer: SignerRecord;
     }) => Promise<void>;
@@ -1001,6 +1016,7 @@ export async function renewRecipientDownloadLinks(
     await sendLinks({
       envelope,
       evidenceUrl: evidenceLink.url,
+      organizationId: envelope.organizationId,
       signedUrl: signedLink?.url ?? null,
       signer,
     });

@@ -98,6 +98,8 @@ export type RecordSystemAuditEventInput = {
   event: SystemAuditEventType;
   ipAddress?: string | null;
   metadata?: Record<string, unknown> | null;
+  /** Organisation scope for tenant-scoped audit logs (null = platform event). */
+  organizationId?: string | null;
   targetUserId?: string | null;
   userAgent?: string | null;
 };
@@ -161,8 +163,9 @@ async function insertChained(
     `
       INSERT INTO system_audit_events (
         id, sequence, event, actor_user_id, actor_email, target_user_id,
-        ip_address, user_agent, metadata, created_at, prev_hash, row_hash
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        ip_address, user_agent, metadata, created_at, prev_hash, row_hash,
+        organization_id
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
     `,
     [
       fields.id,
@@ -177,6 +180,7 @@ async function insertChained(
       fields.createdAt,
       previousHash,
       rowHash,
+      input.organizationId ?? null,
     ],
   );
 
@@ -230,13 +234,31 @@ export async function listSystemAuditEvents(
   {
     before,
     limit = 100,
+    organizationId,
   }: {
     /** Only events with a lower sequence than this. */
     before?: number | null;
     limit?: number;
+    /** When set, restricts results strictly to this organisation's events. */
+    organizationId?: string;
   } = {},
   database: DbExecutor = getDb(),
 ): Promise<SystemAuditEvent[]> {
+  if (organizationId !== undefined) {
+    return queryMany<SystemAuditEvent>(
+      database,
+      `
+        SELECT ${SYSTEM_AUDIT_COLUMNS}
+        FROM system_audit_events
+        WHERE organization_id = $1
+          AND ($2::int IS NULL OR sequence < $2)
+        ORDER BY sequence DESC
+        LIMIT $3
+      `,
+      [organizationId, before ?? null, Math.max(1, Math.min(limit, 1000))],
+    );
+  }
+
   return queryMany<SystemAuditEvent>(
     database,
     `
@@ -255,7 +277,22 @@ export async function listSystemAuditEventsBetween(
   from: number,
   to: number,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<SystemAuditEvent[]> {
+  if (organizationId !== undefined) {
+    return queryMany<SystemAuditEvent>(
+      database,
+      `
+        SELECT ${SYSTEM_AUDIT_COLUMNS}
+        FROM system_audit_events
+        WHERE organization_id = $3
+          AND created_at >= $1 AND created_at <= $2
+        ORDER BY sequence ASC
+      `,
+      [from, to, organizationId],
+    );
+  }
+
   return queryMany<SystemAuditEvent>(
     database,
     `

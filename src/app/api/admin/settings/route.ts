@@ -20,7 +20,10 @@ import {
   getRequestUserAgent,
 } from "@/lib/security/request";
 import { recordSystemAuditEvent } from "@/lib/services/system-audit";
-import { readStoredSettings, resolveSettings } from "@/lib/settings";
+import {
+  readOrganizationSettings,
+  resolveOrganizationSettings,
+} from "@/lib/settings";
 
 // The Organization tab in Settings. Administrators only.
 
@@ -48,18 +51,19 @@ export async function PUT(request: Request) {
   const body: unknown = await request.json().catch(() => null);
 
   try {
-    // The change and its line in the install's audit trail land together.
+    // The change and its line in the organisation's audit trail land together.
     await withTransaction(async (tx) => {
-      // Settings are one row. Holding it while the change is judged and
-      // written keeps a Part 11 switch made meanwhile from being undone, or
-      // a retention period from being set just as the mode goes on.
-      await tx.query(`SELECT id FROM app_settings WHERE id FOR UPDATE`);
+      await tx.query(
+        `SELECT id FROM public.organizations WHERE id = $1 FOR UPDATE`,
+        [session.organizationId],
+      );
 
-      const before = await readStoredSettings(tx);
+      const before = await readOrganizationSettings(session.organizationId, tx);
       const after = await updateOrganizationSettings(
         body ?? {},
-        resolveSettings(before),
+        resolveOrganizationSettings(before, session.organizationId),
         tx,
+        session.organizationId,
       );
       const changes = diffSettings(before, after);
 
@@ -83,6 +87,7 @@ export async function PUT(request: Request) {
                   }
                 : {}),
             },
+            organizationId: session.organizationId,
             userAgent: getRequestUserAgent(request.headers),
           },
           tx,
@@ -92,7 +97,10 @@ export async function PUT(request: Request) {
 
     // Read back rather than trusting the cache, so the form shows exactly
     // what is stored.
-    const saved = resolveSettings(await readStoredSettings());
+    const saved = resolveOrganizationSettings(
+      await readOrganizationSettings(session.organizationId),
+      session.organizationId,
+    );
 
     return NextResponse.json({ settings: toOrganizationSettingsView(saved) });
   } catch (error) {

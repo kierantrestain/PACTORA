@@ -28,7 +28,14 @@ export async function POST(request: Request, context: Context) {
 
   const { id } = await context.params;
 
-  if (!(await loadUsableAccount(session.user.id, id))) {
+  if (
+    !(await loadUsableAccount(
+      session.user.id,
+      id,
+      undefined,
+      session.organizationId,
+    ))
+  ) {
     return NextResponse.json(
       { error: "That email account no longer exists." },
       { status: 404 },
@@ -37,7 +44,12 @@ export async function POST(request: Request, context: Context) {
 
   try {
     await createEmailService({ routed: true }).send(
-      await buildAccountTestMessage(actorOf(session), id),
+      await buildAccountTestMessage(
+        actorOf(session),
+        id,
+        undefined,
+        session.organizationId,
+      ),
     );
 
     return NextResponse.json({ sent: true, to: session.user.email });

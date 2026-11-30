@@ -46,7 +46,12 @@ export async function GET(request: Request) {
         return apiError(400, "invalid_request", describeZodError(query.error));
       }
 
-      const page = await listApiEnvelopes(actor.userId, query.data);
+      const page = await listApiEnvelopes(
+        actor.userId,
+        query.data,
+        undefined,
+        actor.organizationId,
+      );
 
       if (!page) {
         return apiError(
@@ -139,7 +144,11 @@ export async function POST(request: Request) {
             : undefined;
         const key =
           typeof uploadId === "string"
-            ? pendingUploadKeyFor(context.actor.userId, uploadId)
+            ? pendingUploadKeyFor(
+                context.actor.userId,
+                uploadId,
+                context.actor.organizationId,
+              )
             : null;
 
         if (!key) {
@@ -160,6 +169,7 @@ export async function POST(request: Request) {
         readPdf = async () => ({
           body: await readPendingUpload({
             key,
+            organizationId: context.actor.organizationId,
             storageService,
             userId: context.actor.userId,
           }),
@@ -226,6 +236,8 @@ export async function POST(request: Request) {
           const envelope = await getApiEnvelope(
             context.actor.userId,
             envelopeId,
+            undefined,
+            context.actor.organizationId,
           );
 
           return envelope

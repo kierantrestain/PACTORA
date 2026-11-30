@@ -47,9 +47,8 @@ import {
   type CopyRecipientRecord,
 } from "./schemas/signer.ts";
 import {
-  getBranding,
-  readStoredSettings,
-  resolveSettings,
+  getOrganizationBranding,
+  getOrganizationSettings,
 } from "./settings.ts";
 import {
   checkSigningCredentials,
@@ -152,6 +151,7 @@ type SigningEnvelopeRow = {
   evidenceKey: string | null;
   expiresAt: number | null;
   id: string;
+  organizationId: string;
   pageCount: number;
   part11: boolean;
   revisionKey: string | null;
@@ -234,6 +234,7 @@ type SenderRow = {
 type ResolvedSigningContext = {
   envelope: ReturnType<typeof envelopeRecordSchema.parse>;
   fields: Array<ReturnType<typeof fieldRecordSchema.parse>>;
+  organizationId: string;
   pages: Array<ReturnType<typeof envelopePageSchema.parse>>;
   sender: SenderRow;
   signer: ReturnType<typeof signerRecordSchema.parse>;
@@ -389,6 +390,7 @@ function buildCompletionSenderEmail(input: {
   branding: Branding;
   envelopeId: string;
   envelopeTitle: string;
+  organizationId: string;
   senderEmail: string;
   senderName: string;
 }) {
@@ -418,7 +420,9 @@ function buildCompletionSenderEmail(input: {
   );
 
   return {
+    envelopeId: input.envelopeId,
     htmlBody: legalFooter.htmlBody,
+    organizationId: input.organizationId,
     subject,
     template: "completion_notification" as const,
     textBody: legalFooter.textBody,
@@ -431,6 +435,7 @@ function buildDeclineNotificationEmail(input: {
   declineReason?: string;
   envelopeId: string;
   envelopeTitle: string;
+  organizationId: string;
   /** An approver rejected it, rather than a signer declining. */
   rejected?: boolean;
   senderEmail: string;
@@ -470,7 +475,9 @@ function buildDeclineNotificationEmail(input: {
   );
 
   return {
+    envelopeId: input.envelopeId,
     htmlBody: legalFooter.htmlBody,
+    organizationId: input.organizationId,
     subject,
     template: "decline_notification" as const,
     textBody: legalFooter.textBody,
@@ -486,6 +493,7 @@ function buildCompletionSignerEmail(input: {
   evidenceDownloadUrl: string;
   envelopeId: string;
   envelopeTitle: string;
+  organizationId: string;
   senderName: string;
   signerEmail: string;
   signerName: string;
@@ -540,7 +548,9 @@ function buildCompletionSignerEmail(input: {
         sender_name: input.senderName,
       },
     },
+    envelopeId: input.envelopeId,
     htmlBody: legalFooter.htmlBody,
+    organizationId: input.organizationId,
     subject,
     template: "completion_notification" as const,
     textBody: legalFooter.textBody,
@@ -595,6 +605,7 @@ async function getEnvelopeRow(
       `
         SELECT
           id,
+          organization_id AS "organizationId",
           user_id AS "userId",
           title,
           status,
@@ -1225,6 +1236,7 @@ async function sendCompletionEmails(input: {
   emailService: EmailService;
   envelopeId: string;
   envelopeTitle: string;
+  organizationId: string;
   sender: SenderRow;
   signers: Array<ReturnType<typeof signerRecordSchema.parse>>;
 }) {
@@ -1246,7 +1258,11 @@ async function sendCompletionEmails(input: {
   const attach = fitsAsAttachments(attachments);
   const senderName = normalizeSenderName(input.sender);
   const issuedAt = Math.floor(Date.now() / 1000);
-  const branding = await getBranding();
+  const branding = await getOrganizationBranding(
+    input.organizationId,
+    process.env,
+    input.database,
+  );
   // Signers first, then the people who only get a copy: the place in this
   // list is part of each message's idempotency key.
   const recipients = [
@@ -1300,6 +1316,7 @@ async function sendCompletionEmails(input: {
             envelopeId: input.envelopeId,
             envelopeTitle: input.envelopeTitle,
             evidenceDownloadUrl: redactedEvidenceLink.url,
+            organizationId: input.organizationId,
             senderName,
             signedDownloadUrl: signedLink.url,
             signerEmail: signer.email,
@@ -1317,6 +1334,7 @@ async function sendCompletionEmails(input: {
         branding,
         envelopeId: input.envelopeId,
         envelopeTitle: input.envelopeTitle,
+        organizationId: input.organizationId,
         senderEmail: input.sender.email,
         senderName,
       }),
@@ -1473,7 +1491,11 @@ export async function sendSignerEmailCode(
   }
 
   const issued = issueEmailCode();
-  const branding = await getBranding();
+  const branding = await getOrganizationBranding(
+    context.organizationId,
+    process.env,
+    database,
+  );
   // Claim the resend window and save the code in one statement, so two
   // tabs cannot both send, leaving one emailed code already replaced.
   const presentedTokenHash = hashOpaqueToken(token);
@@ -1560,7 +1582,9 @@ export async function sendSignerEmailCode(
 
   try {
     delivery = await emailService.send({
+      envelopeId: context.envelope.id,
       htmlBody: body.htmlBody,
+      organizationId: context.organizationId,
       subject: `Your code for "${context.envelope.title}"`,
       template: "signing_code",
       textBody: body.textBody,
@@ -1644,6 +1668,42 @@ export async function verifySignerCheck(
   }
 
   if (parsed.method === "account") {
+    const orgMembership = await queryOne<{ user_id: string }>(
+      database,
+      `SELECT user_id
+       FROM public.organization_memberships
+       WHERE organization_id = $1 AND user_id = $2`,
+      [context.organizationId, state.accountUserId!],
+    );
+
+    if (!orgMembership) {
+      await recordAuditEvent(
+        {
+          actorEmail: context.signer.email,
+          actorType: "signer",
+          envelopeId: context.envelope.id,
+          event: "verification_failed",
+          ipAddress: requestMeta.ipAddress ?? null,
+          metadata: {
+            ...signerAuditMetadata(context),
+            locked: false,
+            method: parsed.method,
+          },
+          userAgent: requestMeta.userAgent ?? null,
+        },
+        database,
+      );
+
+      throw new SigningMutationError(
+        describeCredentialFailure({
+          attemptsLeft: MAX_SIGNING_PASSWORD_ATTEMPTS,
+          identityNotConfirmed: true,
+          locked: false,
+        }),
+        400,
+      );
+    }
+
     const result = await checkSigningCredentials(
       {
         email: parsed.email,
@@ -1831,9 +1891,14 @@ async function readSignerDisclosure(
   context: SigningContext,
   database: DbExecutor,
 ) {
-  // Read fresh, not from the short settings cache, so the words and the
-  // support address in them are the ones saved right now.
-  const settings = resolveSettings(await readStoredSettings(database));
+  // Read fresh from the envelope's own organisation (passing `database`
+  // bypasses the short settings cache), so the words and support address
+  // match what this organisation's administrator saved right now.
+  const settings = await getOrganizationSettings(
+    context.organizationId,
+    process.env,
+    database,
+  );
   const customDisclosure = normalizeCustomDisclosure(
     settings.consentDisclosure,
   );
@@ -2082,6 +2147,7 @@ async function resolveSigningContext(
   return {
     envelope: mapEnvelopeRow(envelopeRow),
     fields: (await listFieldRows(envelopeRow.id, database)).map(mapFieldRow),
+    organizationId: envelopeRow.organizationId,
     pages: (await listPageRows(envelopeRow.id, database)).map(mapPageRow),
     sender,
     signer,
@@ -2266,6 +2332,38 @@ async function reauthenticatePart11Signer(
   if (!reauthentication) {
     throw new SigningMutationError(
       "Enter your email address and password to sign.",
+      400,
+    );
+  }
+
+  const orgMembership = await queryOne<{ user_id: string }>(
+    database,
+    `SELECT user_id
+     FROM public.organization_memberships
+     WHERE organization_id = $1 AND user_id = $2`,
+    [context.organizationId, state.accountUserId],
+  );
+
+  if (!orgMembership) {
+    await recordAuditEvent(
+      {
+        actorEmail: context.signer.email,
+        actorType: "signer",
+        envelopeId: context.envelope.id,
+        event: "reauthentication_failed",
+        ipAddress: requestMeta.ipAddress ?? null,
+        metadata: { ...signerAuditMetadata(context), locked: false },
+        userAgent: requestMeta.userAgent ?? null,
+      },
+      database,
+    );
+
+    throw new SigningMutationError(
+      describeCredentialFailure({
+        attemptsLeft: MAX_SIGNING_PASSWORD_ATTEMPTS,
+        identityNotConfirmed: true,
+        locked: false,
+      }),
       400,
     );
   }
@@ -2562,6 +2660,7 @@ function buildSignerSubmission(
       const imageKey = buildSignatureImageKey({
         envelopeId: context.envelope.id,
         fieldId: field.id,
+        organizationId: context.organizationId,
         submissionId,
         userId: context.envelope.userId,
       });
@@ -3119,9 +3218,13 @@ async function submitSigningOnce(
 
       for (const nextSignerDelivery of invitations) {
         try {
-          const delivery = await emailService.send(
-            buildSigningInvitationEmail({
-              branding: await getBranding(),
+          const delivery = await emailService.send({
+            ...buildSigningInvitationEmail({
+              branding: await getOrganizationBranding(
+                context.organizationId,
+                process.env,
+                database,
+              ),
               envelopeTitle: context.envelope.title,
               expiresAt: nextSignerDeadline,
               role: nextSignerDelivery.role,
@@ -3130,7 +3233,9 @@ async function submitSigningOnce(
               signerName: nextSignerDelivery.name,
               signingUrl: nextSignerDelivery.url,
             }),
-          );
+            envelopeId: context.envelope.id,
+            organizationId: context.organizationId,
+          });
 
           await recordEmailSent(
             {
@@ -3184,6 +3289,7 @@ async function submitSigningOnce(
     );
     const storageIdentity = {
       envelopeId: context.envelope.id,
+      organizationId: context.organizationId,
       userId: context.envelope.userId,
     };
     const storedArtifactKeys = [
@@ -3257,6 +3363,7 @@ async function submitSigningOnce(
             copyRecipients,
             envelope: context.envelope,
             fields: completedFields,
+            organizationId: context.organizationId,
             pages: context.pages,
             signers: completedSigners,
             sourcePdf: {
@@ -3435,6 +3542,7 @@ async function submitSigningOnce(
         emailService,
         envelopeId: context.envelope.id,
         envelopeTitle: context.envelope.title,
+        organizationId: context.organizationId,
         sender: context.sender,
         signers: completedSigners,
       });
@@ -3610,6 +3718,7 @@ async function declineSigningOnce(
   });
   const storageIdentity = {
     envelopeId: context.envelope.id,
+    organizationId: context.organizationId,
     userId: context.envelope.userId,
   };
   const canonicalCertificate = {
@@ -3844,10 +3953,15 @@ async function declineSigningOnce(
   try {
     const delivery = await emailService.send(
       buildDeclineNotificationEmail({
-        branding: await getBranding(),
+        branding: await getOrganizationBranding(
+          context.organizationId,
+          process.env,
+          database,
+        ),
         declineReason,
         envelopeId: context.envelope.id,
         envelopeTitle: context.envelope.title,
+        organizationId: context.organizationId,
         rejected: isApprover(context.signer),
         senderEmail: context.sender.email,
         senderName: normalizeSenderName(context.sender),

@@ -70,7 +70,7 @@ export async function POST(
       session.user.id,
       id,
       parsed.data.reminderIntervalDays,
-      { database: getDb() },
+      { database: getDb(), organizationId: session.organizationId },
     );
 
     return NextResponse.json(result, { headers: noStore, status: 200 });

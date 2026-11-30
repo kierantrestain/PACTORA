@@ -41,13 +41,17 @@ export async function POST(request: Request, context: RouteContext) {
       }
     }
 
-    const link = await issueEmbedLink({
-      apiKeyId: api.actor.apiKeyId,
-      envelopeId: id,
-      origin: body?.origin,
-      signerId,
-      userId: api.actor.userId,
-    });
+    const link = await issueEmbedLink(
+      {
+        apiKeyId: api.actor.apiKeyId,
+        envelopeId: id,
+        organizationId: api.actor.organizationId,
+        origin: body?.origin,
+        signerId,
+        userId: api.actor.userId,
+      },
+      { organizationId: api.actor.organizationId },
+    );
 
     return apiJson({ ...link, object: "embed_link" }, { status: 201 });
   });

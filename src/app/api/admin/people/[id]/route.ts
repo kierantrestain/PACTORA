@@ -74,6 +74,7 @@ export async function PATCH(request: Request, context: PersonRouteContext) {
       role,
       getDb(),
       getRequestClient(request.headers),
+      session.organizationId,
     );
 
     logSecurityEvent("info", {
@@ -86,7 +87,14 @@ export async function PATCH(request: Request, context: PersonRouteContext) {
     });
 
     return NextResponse.json(
-      { ...(await listPeople({ search })), you: session.user.id },
+      {
+        ...(await listPeople({
+          organizationId: session.organizationId,
+          search,
+        })),
+        actorRole: session.organizationRole,
+        you: session.user.id,
+      },
       { headers: noStore },
     );
   } catch (error) {

@@ -30,8 +30,12 @@ export async function GET(request: Request) {
   }
 
   return NextResponse.json({
-    canEdit: await isAdministrator(session.user.id),
-    templates: await listTemplates(),
+    canEdit: await isAdministrator(
+      session.user.id,
+      undefined,
+      session.organizationId,
+    ),
+    templates: await listTemplates(undefined, session.organizationId),
   });
 }
 
@@ -45,7 +49,13 @@ export async function PUT(request: Request) {
     return session;
   }
 
-  if (!(await isAdministrator(session.user.id))) {
+  if (
+    !(await isAdministrator(
+      session.user.id,
+      undefined,
+      session.organizationId,
+    ))
+  ) {
     return NextResponse.json(
       { error: "Only an administrator can change email templates." },
       { status: 403 },
@@ -59,9 +69,16 @@ export async function PUT(request: Request) {
   }
 
   try {
-    await saveTemplate(parsed.data, session.user.id);
+    await saveTemplate(
+      parsed.data,
+      session.user.id,
+      undefined,
+      session.organizationId,
+    );
 
-    return NextResponse.json({ templates: await listTemplates() });
+    return NextResponse.json({
+      templates: await listTemplates(undefined, session.organizationId),
+    });
   } catch (error) {
     return emailErrorResponse(error, request, {
       fallback: "The template could not be saved.",

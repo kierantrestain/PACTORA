@@ -398,6 +398,14 @@ function createFakeAuditDb() {
       );
     }
 
+    if (sql.includes("from public.organization_memberships")) {
+      return queryResult([{ organization_id: "org_default" }]);
+    }
+
+    if (sql.includes("from public.organizations")) {
+      return queryResult([{ id: "org_default", name: "Test Org" }]);
+    }
+
     if (
       sql.includes("webhook_deliveries") ||
       sql.includes("webhook_endpoints")

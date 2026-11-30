@@ -8,6 +8,11 @@ import {
 } from "./db/connection.ts";
 import { EnvelopeMutationError } from "./envelopes.ts";
 import {
+  getDefaultInstallOrganizationId,
+  getPrimaryOrganizationIdForUser,
+  isOrgAdminRole,
+} from "./organizations.ts";
+import {
   deletePendingFile,
   listEnvelopeStorageKeys,
   queueFileDeletions,
@@ -45,6 +50,7 @@ type FinishedEnvelopeRow = {
   evidenceSha256: string | null;
   finishedAt: number | null;
   id: string;
+  organizationId: string;
   ownerUserId: string;
   part11: boolean;
   recipientEvidenceSha256: string | null;
@@ -54,7 +60,7 @@ type FinishedEnvelopeRow = {
   title: string;
 };
 
-type OwnerRow = { email: string; name: string | null; role: string };
+type OwnerRow = { email: string; name: string | null };
 
 type ScheduleRow = {
   deleteAfter: number;
@@ -79,6 +85,7 @@ export type ScheduledEnvelopeDeletion = {
 export type EnvelopeDeletionRequest = {
   actor: { email: string; userId: string };
   ipAddress?: string | null;
+  organizationId?: string;
   reason?: unknown;
   userAgent?: string | null;
 };
@@ -131,13 +138,23 @@ async function lockFinishedEnvelope(
   tx: DbExecutor,
   envelopeId: string,
   actorUserId: string | null,
+  organizationId?: string,
 ): Promise<{ envelope: FinishedEnvelopeRow; owner: OwnerRow | null }> {
   // Whose envelope it is, read first without a lock, so that the sender's
   // account row can be taken before the envelope row.
-  const located = await queryOne<{ ownerUserId: string }>(
+  const located = await queryOne<{
+    organizationId: string;
+    ownerUserId: string;
+  }>(
     tx,
-    `SELECT user_id AS "ownerUserId" FROM envelopes WHERE id = $1`,
-    [envelopeId],
+    `
+      SELECT
+        user_id AS "ownerUserId",
+        organization_id AS "organizationId"
+      FROM envelopes
+      WHERE id = $1${organizationId ? " AND organization_id = $2" : ""}
+    `,
+    organizationId ? [envelopeId, organizationId] : [envelopeId],
   );
 
   if (!located) {
@@ -146,24 +163,27 @@ async function lockFinishedEnvelope(
 
   const owner = await queryOne<OwnerRow>(
     tx,
-    `SELECT email, name, role FROM public."user" WHERE id = $1 FOR SHARE`,
+    `SELECT email, name FROM public."user" WHERE id = $1 FOR SHARE`,
     [located.ownerUserId],
   );
   let actorIsAdmin = true;
 
   if (actorUserId !== null) {
     const actorIsOwner = located.ownerUserId === actorUserId;
-    const actorRole = actorIsOwner
-      ? owner
-      : await queryOne<{ role: string }>(
-          tx,
-          `SELECT role FROM public."user" WHERE id = $1 FOR SHARE`,
-          [actorUserId],
-        );
+    const actorMembership = await queryOne<{ role: string }>(
+      tx,
+      `
+        SELECT role
+        FROM public.organization_memberships
+        WHERE organization_id = $1 AND user_id = $2
+        FOR SHARE
+      `,
+      [located.organizationId, actorUserId],
+    );
 
-    actorIsAdmin = actorRole?.role === "admin";
+    actorIsAdmin = isOrgAdminRole(actorMembership?.role);
 
-    // Someone else's envelope is not there for anyone but an
+    // Someone else's envelope is not there for anyone but an organisation
     // administrator.
     if (!actorIsOwner && !actorIsAdmin) {
       throw new EnvelopeMutationError("Envelope not found.", 404);
@@ -175,6 +195,7 @@ async function lockFinishedEnvelope(
     `
       SELECT
         id,
+        organization_id AS "organizationId",
         user_id AS "ownerUserId",
         title,
         status,
@@ -185,10 +206,10 @@ async function lockFinishedEnvelope(
         recipient_evidence_sha256 AS "recipientEvidenceSha256",
         COALESCE(completed_at, declined_at, voided_at) AS "finishedAt"
       FROM envelopes
-      WHERE id = $1
+      WHERE id = $1 AND organization_id = $2
       FOR UPDATE
     `,
-    [envelopeId],
+    [envelopeId, located.organizationId],
   );
 
   if (!envelope) {
@@ -239,15 +260,16 @@ const SCHEDULE_COLUMNS = `
 export async function getScheduledEnvelopeDeletion(
   envelopeId: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<ScheduledEnvelopeDeletion | null> {
   const row = await queryOne<ScheduleRow>(
     database,
     `
       SELECT ${SCHEDULE_COLUMNS}
       FROM scheduled_envelope_deletions
-      WHERE envelope_id = $1 AND cancelled_at IS NULL
+      WHERE envelope_id = $1 AND cancelled_at IS NULL${organizationId ? " AND organization_id = $2" : ""}
     `,
-    [envelopeId],
+    organizationId ? [envelopeId, organizationId] : [envelopeId],
   );
 
   return row
@@ -376,6 +398,7 @@ export async function scheduleEnvelopeDeletion(
   {
     actor,
     ipAddress = null,
+    organizationId: requestOrganizationId,
     reason,
     userAgent = null,
   }: EnvelopeDeletionRequest,
@@ -383,18 +406,31 @@ export async function scheduleEnvelopeDeletion(
     database = getDb(),
     emailService,
     now = currentTime(),
+    organizationId: optionOrganizationId,
   }: {
     database?: DbPool;
     emailService?: EmailService;
     now?: number;
+    organizationId?: string;
   } = {},
 ): Promise<ScheduledEnvelopeDeletion> {
+  const orgId =
+    requestOrganizationId ??
+    optionOrganizationId ??
+    (await getPrimaryOrganizationIdForUser(actor.userId, database)) ??
+    (await getDefaultInstallOrganizationId(database));
+
+  if (!orgId) {
+    throw new EnvelopeMutationError("Envelope not found.", 404);
+  }
+
   const deleteAfter = now + ENVELOPE_DELETION_WAIT_DAYS * DAY_IN_SECONDS;
   const scheduled = await withTransaction(async (tx) => {
     const { envelope, owner } = await lockFinishedEnvelope(
       tx,
       envelopeId,
       actor.userId,
+      orgId,
     );
     const deletionReason = parseReason(reason, envelope.part11);
     const senderIsActor = envelope.ownerUserId === actor.userId;
@@ -402,10 +438,12 @@ export async function scheduleEnvelopeDeletion(
     const inserted = await tx.query(
       `
         INSERT INTO scheduled_envelope_deletions (
-          envelope_id, requested_by_user_id, requested_by_email,
-          requested_at, delete_after, reason, sender_notified_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+          envelope_id, organization_id, requested_by_user_id,
+          requested_by_email, requested_at, delete_after, reason,
+          sender_notified_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         ON CONFLICT (envelope_id) DO UPDATE SET
+          organization_id = EXCLUDED.organization_id,
           requested_by_user_id = EXCLUDED.requested_by_user_id,
           requested_by_email = EXCLUDED.requested_by_email,
           requested_at = EXCLUDED.requested_at,
@@ -421,6 +459,7 @@ export async function scheduleEnvelopeDeletion(
       `,
       [
         envelope.id,
+        envelope.organizationId,
         actor.userId,
         actor.email,
         now,
@@ -454,6 +493,7 @@ export async function scheduleEnvelopeDeletion(
           status: envelope.status,
           title: envelope.title,
         },
+        organizationId: envelope.organizationId,
         targetUserId: envelope.ownerUserId,
         userAgent,
       },
@@ -512,23 +552,37 @@ export async function cancelEnvelopeDeletion(
   {
     actor,
     ipAddress = null,
+    organizationId: requestOrganizationId,
     userAgent = null,
   }: Omit<EnvelopeDeletionRequest, "reason">,
   {
     database = getDb(),
     emailService,
     now = currentTime(),
+    organizationId: optionOrganizationId,
   }: {
     database?: DbPool;
     emailService?: EmailService;
     now?: number;
+    organizationId?: string;
   } = {},
 ): Promise<{ envelopeId: string }> {
+  const orgId =
+    requestOrganizationId ??
+    optionOrganizationId ??
+    (await getPrimaryOrganizationIdForUser(actor.userId, database)) ??
+    (await getDefaultInstallOrganizationId(database));
+
+  if (!orgId) {
+    throw new EnvelopeMutationError("Envelope not found.", 404);
+  }
+
   const cancelled = await withTransaction(async (tx) => {
     const { envelope, owner } = await lockFinishedEnvelope(
       tx,
       envelopeId,
       actor.userId,
+      orgId,
     );
     // Kept, marked cancelled, until the sender has been told: a notice
     // that was going out at this moment still gets its answer.
@@ -537,10 +591,10 @@ export async function cancelEnvelopeDeletion(
       `
         UPDATE scheduled_envelope_deletions
         SET cancelled_at = $2, cancelled_by_user_id = $3, cancelled_by_email = $4
-        WHERE envelope_id = $1 AND cancelled_at IS NULL
+        WHERE envelope_id = $1 AND organization_id = $5 AND cancelled_at IS NULL
         RETURNING ${SCHEDULE_COLUMNS}
       `,
-      [envelope.id, now, actor.userId, actor.email],
+      [envelope.id, now, actor.userId, actor.email, envelope.organizationId],
     );
 
     if (!schedule) {
@@ -564,6 +618,7 @@ export async function cancelEnvelopeDeletion(
           requestedByEmail: schedule.requestedByEmail,
           title: envelope.title,
         },
+        organizationId: envelope.organizationId,
         targetUserId: envelope.ownerUserId,
         userAgent,
       },
@@ -682,6 +737,7 @@ export async function deleteScheduledEnvelope(
           status: envelope.status,
           title: envelope.title,
         },
+        organizationId: envelope.organizationId,
         targetUserId: envelope.ownerUserId,
       },
       tx,
@@ -694,7 +750,10 @@ export async function deleteScheduledEnvelope(
     const storageKeys = await listEnvelopeStorageKeys(envelope.id, tx);
 
     await queueFileDeletions(envelope.id, storageKeys, now, tx);
-    await tx.query(`DELETE FROM envelopes WHERE id = $1`, [envelope.id]);
+    await tx.query(
+      `DELETE FROM envelopes WHERE id = $1 AND organization_id = $2`,
+      [envelope.id, envelope.organizationId],
+    );
 
     return storageKeys;
   }, database);

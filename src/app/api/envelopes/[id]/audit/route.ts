@@ -30,13 +30,23 @@ export async function GET(
 
   try {
     // Its sender's, or, once sent, a teammate's or any administrator's.
-    const access = await resolveEnvelopeViewerAccess(sessionResult.user.id, id);
-    const file = await exportEnvelopeAuditCsv(
-      access?.ownerUserId ?? sessionResult.user.id,
+    const access = await resolveEnvelopeViewerAccess(
+      sessionResult.user.id,
       id,
+      undefined,
+      sessionResult.organizationId,
     );
 
-    if (access && !access.viewerIsOwner) {
+    if (!access) {
+      return NextResponse.json(
+        { error: "Envelope not found." },
+        { status: 404 },
+      );
+    }
+
+    const file = await exportEnvelopeAuditCsv(access.ownerUserId, id);
+
+    if (!access.viewerIsOwner) {
       // An administrator or a teammate taking a copy of someone else's
       // records is on record in the install's audit trail. No record, no
       // file.
@@ -51,6 +61,7 @@ export async function GET(
           ownerEmail: access.ownerEmail,
           ownerUserId: access.ownerUserId,
         },
+        organizationId: sessionResult.organizationId,
         targetUserId: access.ownerUserId,
         userAgent: request.headers.get("user-agent"),
       });

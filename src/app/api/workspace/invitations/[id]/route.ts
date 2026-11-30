@@ -15,7 +15,12 @@ export async function DELETE(
   }
 
   try {
-    await revokeInvitation((await params).id, session.user.id);
+    await revokeInvitation(
+      (await params).id,
+      session.user.id,
+      undefined,
+      session.organizationId,
+    );
 
     return new Response(null, { status: 204 });
   } catch (error) {

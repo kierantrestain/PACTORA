@@ -65,15 +65,25 @@ export async function POST(request: Request, context: Context) {
         );
       }
 
-      await voidSentEnvelope(actor.userId, id, {
-        ipAddress: actor.ipAddress,
-        reason: reason ?? null,
-        senderEmail: actor.email,
-        senderName: actor.name.trim() ? actor.name : actor.email,
-        userAgent: actor.userAgent,
-      });
+      await voidSentEnvelope(
+        actor.userId,
+        id,
+        {
+          ipAddress: actor.ipAddress,
+          reason: reason ?? null,
+          senderEmail: actor.email,
+          senderName: actor.name.trim() ? actor.name : actor.email,
+          userAgent: actor.userAgent,
+        },
+        { organizationId: actor.organizationId },
+      );
 
-      const envelope = await getApiEnvelope(actor.userId, id);
+      const envelope = await getApiEnvelope(
+        actor.userId,
+        id,
+        undefined,
+        actor.organizationId,
+      );
 
       return envelope
         ? apiJson(envelope)

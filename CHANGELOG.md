@@ -8,6 +8,28 @@ release says when it does.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-11-30 (PACTORA Multi-Tenant Commercial Platform)
+
+### Added
+
+- Genuine multi-tenant architecture: `organizations`, `organization_memberships` (`owner`, `admin`, `member`), server-derived `session.active_organization_id`, organisation switcher and creation dialog in the workspace account menu, and tenant-scoped API endpoints (`/api/organizations`, `/api/organizations/switch`, `/api/organizations/export`).
+- Explicit separation of platform administration (`user.is_platform_admin`) from organisation administration; organisation owners/admins never receive platform-wide privileges (such as `/api/admin/updates`).
+- Two explicit deployment models via `PACTORA_DEPLOYMENT_MODE` (`hosted` vs `self-hosted`), keeping dedicated perpetual-licence Docker self-hosting intact with zero dependency on the hosted platform.
+- Public hosted customer registration accepting any valid email address (Gmail, Outlook, iCloud, corporate domains) with transactional independent organisation creation, mandatory email verification, and zero leakage of other organisations' names or domain rules.
+- End-to-end tenant isolation across all 23 organisation-owned tables, API routes, API v1 keys, webhooks, email accounts/templates/deliveries, storage keys (`orgs/<orgId>/...`), scheduled jobs, and PostgreSQL Row-Level Security (`FORCE ROW LEVEL SECURITY`) defence in depth across 20 tenant tables.
+- Per-organisation branding, logos (`/api/brand/logo?org=<id>`), invitation domain policies (`invitationAllowedDomains`), security/retention/signing settings, and commercial licence/entitlement metadata.
+- Safe additive V1.1 → V1.2 migration (`20261130120000_multi_tenant_organizations.sql`) preserving all existing V1.1 users, password hashes, documents, audit chains, and storage references inside `org_default`, accompanied by `npm run db:verify-v1.2` (`scripts/verify-migration-v1.2.ts`) and guarded rollback (`scripts/rollback-v1.2.sql`).
+- Real PostgreSQL multi-tenant isolation & RLS test suite (`src/lib/multi-tenant-isolation.dbtest.ts`), V1.1 → V1.2 migration integrity test (`src/lib/migration-v12.dbtest.ts`), and Playwright hosted & multi-organisation browser acceptance suites (`e2e/hosted-multi-tenant.spec.ts`, `e2e/multi-tenant.spec.ts`).
+
+### Fixed
+
+- Closed cross-tenant leak on `/api/v1/webhook-deliveries` by scoping queries strictly to the authenticating API key's organisation.
+- Fixed invitation expiry timestamp comparison in `invite-shell.tsx` (seconds vs milliseconds).
+
+### Migration
+
+- One additive migration, `20261130120000_multi_tenant_organizations.sql`, applied automatically by `npm run db:migrate` (and Vercel builds). Verify with `npm run db:verify-v1.2`.
+
 ## [1.1.0] - 2026-11-30 (PACTORA)
 
 ### Added

@@ -3,6 +3,12 @@ import { randomBytes } from "node:crypto";
 import { hashPassword } from "better-auth/crypto";
 
 import { withTransaction, type DbPool } from "./db/connection.ts";
+import {
+  addOrganizationMember,
+  createOrganizationForUser,
+  deriveDefaultOrganizationName,
+  getDefaultInstallOrganizationId,
+} from "./organizations.ts";
 import { emailSchema, nameSchema } from "./schemas/common.ts";
 import { readSetupState, saveSettings } from "./settings.ts";
 import { SETUP_ADVISORY_LOCK_ID } from "./setup.ts";
@@ -78,8 +84,8 @@ export async function provisionOwner(
     await tx.query(
       `
         insert into public."user"
-          (id, name, email, "emailVerified", role, "createdAt", "updatedAt")
-        values ($1, $2, $3, true, 'admin', now(), now())
+          (id, name, email, "emailVerified", role, is_platform_admin, "createdAt", "updatedAt")
+        values ($1, $2, $3, true, 'admin', true, now(), now())
       `,
       [userId, name.data, normalizedEmail],
     );
@@ -103,6 +109,29 @@ export async function provisionOwner(
       tx,
     );
 
+    const defaultOrgId = await getDefaultInstallOrganizationId(tx);
+
+    if (defaultOrgId) {
+      await addOrganizationMember(
+        { organizationId: defaultOrgId, role: "owner", userId },
+        tx,
+      );
+    } else {
+      await createOrganizationForUser(
+        {
+          allowedEmailDomains: [...policy.allowedEmailDomains],
+          invitationAllowedDomains: [...policy.allowedEmailDomains],
+          isDefaultInstall: true,
+          licenseModel: "perpetual",
+          name: deriveDefaultOrganizationName(name.data, normalizedEmail),
+          ownerUserId: userId,
+          planTier: "perpetual",
+          signupMode: policy.signupMode,
+        },
+        tx,
+      );
+    }
+
     return { email: normalizedEmail, userId };
   }, database);
 }
@@ -125,11 +154,12 @@ export async function promoteOwner(
       throw new OwnerProvisioningError("This workspace already has an owner.");
     }
 
-    const promoted = await tx.query<{ id: string }>(
+    const promoted = await tx.query<{ id: string; name: string }>(
       `
-        update public."user" set role = 'admin', "updatedAt" = now()
+        update public."user"
+        set role = 'admin', is_platform_admin = true, "updatedAt" = now()
         where lower(email) = $1 and "emailVerified"
-        returning id
+        returning id, name
       `,
       [email],
     );
@@ -142,6 +172,30 @@ export async function promoteOwner(
     }
 
     await saveSettings({ setupCompletedAt: Math.floor(Date.now() / 1000) }, tx);
+
+    const defaultOrgId = await getDefaultInstallOrganizationId(tx);
+
+    if (defaultOrgId) {
+      await addOrganizationMember(
+        { organizationId: defaultOrgId, role: "owner", userId },
+        tx,
+      );
+    } else {
+      await createOrganizationForUser(
+        {
+          isDefaultInstall: true,
+          licenseModel: "perpetual",
+          name: deriveDefaultOrganizationName(
+            promoted.rows[0]?.name ?? "",
+            email,
+          ),
+          ownerUserId: userId,
+          planTier: "perpetual",
+          signupMode: "closed",
+        },
+        tx,
+      );
+    }
 
     return { email, userId };
   }, database);

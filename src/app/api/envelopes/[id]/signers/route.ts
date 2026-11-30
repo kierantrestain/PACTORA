@@ -36,6 +36,7 @@ export async function PUT(
       id,
       body,
       getDb(),
+      session.organizationId,
     );
 
     return NextResponse.json(result, { status: 200 });

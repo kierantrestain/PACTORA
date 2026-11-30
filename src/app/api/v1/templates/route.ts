@@ -9,7 +9,11 @@ export async function GET(request: Request) {
     "read",
     "api_template_list_failure",
     async ({ actor }) => {
-      const templates = await listTemplatesForUser(actor.userId);
+      const templates = await listTemplatesForUser(
+        actor.userId,
+        undefined,
+        actor.organizationId,
+      );
 
       return apiJson({
         data: templates.map((template) => ({

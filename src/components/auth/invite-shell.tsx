@@ -29,7 +29,7 @@ type Invitation = {
   expiresAt: number;
   inviterName: string | null;
   organizationName: string | null;
-  role: "admin" | "user";
+  role: "owner" | "admin" | "member" | "user";
 };
 
 type LoadState =
@@ -74,10 +74,18 @@ async function fetchInvitation(token: string): Promise<LoadState> {
 
     if (
       typeof payload.expiresAt === "number" &&
-      payload.expiresAt < Date.now()
+      payload.expiresAt * 1000 < Date.now()
     ) {
       return { state: "expired" };
     }
+
+    const role =
+      payload.role === "owner" ||
+      payload.role === "admin" ||
+      payload.role === "member" ||
+      payload.role === "user"
+        ? payload.role
+        : "member";
 
     return {
       invitation: {
@@ -86,7 +94,7 @@ async function fetchInvitation(token: string): Promise<LoadState> {
         expiresAt: payload.expiresAt ?? 0,
         inviterName: payload.inviterName ?? null,
         organizationName: payload.organizationName ?? null,
-        role: payload.role === "admin" ? "admin" : "user",
+        role,
       },
       state: "ready",
     };
@@ -271,7 +279,12 @@ function ReadyInvitation({
         "You were invited as "
       )}
       <strong className="font-bold text-(--fg)">{invitation.email}</strong>
-      {invitation.role === "admin" ? " as an administrator" : ""}.
+      {invitation.role === "owner"
+        ? " as an owner"
+        : invitation.role === "admin"
+          ? " as an administrator"
+          : ""}
+      .
     </>
   );
   const sameAccount =

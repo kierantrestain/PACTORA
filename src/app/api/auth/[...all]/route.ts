@@ -1,6 +1,7 @@
 import { toNextJsHandler } from "better-auth/next-js";
 
 import { getAuth } from "@/lib/auth/server";
+import { runWithSignupOrganizationName } from "@/lib/auth/setup-context";
 
 type AuthHandlers = ReturnType<typeof toNextJsHandler>;
 
@@ -12,6 +13,35 @@ function getHandlers(): AuthHandlers {
   cachedHandlers ??= toNextJsHandler(getAuth());
 
   return cachedHandlers;
+}
+
+function isEmailSignUpPath(request: Request): boolean {
+  try {
+    const pathname = new URL(request.url).pathname.replace(/\/+$/, "");
+    return pathname === "/api/auth/sign-up/email";
+  } catch {
+    return false;
+  }
+}
+
+async function readSignupOrganizationName(
+  request: Request,
+): Promise<string | null> {
+  try {
+    const cloned = request.clone();
+    const body = (await cloned.json().catch(() => null)) as {
+      organizationName?: unknown;
+    } | null;
+
+    if (typeof body?.organizationName !== "string") {
+      return null;
+    }
+
+    const trimmed = body.organizationName.trim().slice(0, 120);
+    return trimmed.length > 0 ? trimmed : null;
+  } catch {
+    return null;
+  }
 }
 
 export function DELETE(request: Request) {
@@ -27,7 +57,17 @@ export function PATCH(request: Request) {
 }
 
 export async function POST(request: Request) {
-  return getHandlers().POST(request);
+  const authHandler = getHandlers();
+
+  if (isEmailSignUpPath(request)) {
+    const orgName = await readSignupOrganizationName(request);
+
+    return runWithSignupOrganizationName(orgName, () =>
+      authHandler.POST(request),
+    );
+  }
+
+  return authHandler.POST(request);
 }
 
 export function PUT(request: Request) {

@@ -68,6 +68,8 @@ export default defineConfig({
         NEXT_TELEMETRY_DISABLED: "1",
         // The breach check calls an outside service; the test must not.
         PASSWORD_BREACH_CHECK: "off",
+        PACTORA_DEPLOYMENT_MODE:
+          process.env.PACTORA_DEPLOYMENT_MODE ?? "self-hosted",
         SETUP_TOKEN: e2eSetupToken,
         // "local" unless E2E_STORAGE_DRIVER says otherwise. With "blob" and a
         // BLOB_READ_WRITE_TOKEN in the environment, the same test runs against

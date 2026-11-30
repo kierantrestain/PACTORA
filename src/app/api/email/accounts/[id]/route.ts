@@ -25,13 +25,17 @@ export async function PATCH(request: Request, context: Context) {
   const { id } = await context.params;
 
   try {
-    const account = await updateAccount(
-      actorOf(session),
-      id,
-      await readJson(request),
-    );
+    const actor = actorOf(session);
+    const account = await updateAccount(actor, id, await readJson(request), {
+      organizationId: session.organizationId,
+    });
 
-    await settleConnectedAccount(actorOf(session), account.id);
+    await settleConnectedAccount(
+      actor,
+      account.id,
+      undefined,
+      session.organizationId,
+    );
 
     return NextResponse.json({ account });
   } catch (error) {
@@ -52,7 +56,9 @@ export async function DELETE(request: Request, context: Context) {
   const { id } = await context.params;
 
   try {
-    const result = await disconnectAccount(actorOf(session), id);
+    const result = await disconnectAccount(actorOf(session), id, {
+      organizationId: session.organizationId,
+    });
 
     return NextResponse.json(result);
   } catch (error) {

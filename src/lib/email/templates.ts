@@ -4,6 +4,10 @@ import {
   queryOne,
   type DbExecutor,
 } from "../db/connection.ts";
+import {
+  getDefaultInstallOrganizationId,
+  getPrimaryOrganizationIdForUser,
+} from "../organizations.ts";
 import { escapeHtml } from "../utils/html.ts";
 
 // An organisation's own wording for a few messages: the subject and the
@@ -141,17 +145,30 @@ export function renderSubject(
 export async function getTemplateCopy(
   kind: EditableTemplateKind,
   database: DbExecutor | null = null,
+  organizationId?: string | null,
 ): Promise<TemplateCopy | null> {
   try {
+    const db = database ?? getDb();
+    const orgId =
+      organizationId === null
+        ? null
+        : (organizationId ?? (await getDefaultInstallOrganizationId(db)));
+
+    if (!orgId) {
+      return null;
+    }
+
     return await queryOne<TemplateCopy>(
-      database ?? getDb(),
-      `SELECT subject, intro FROM email_templates WHERE kind = $1`,
-      [kind],
+      db,
+      `SELECT subject, intro FROM email_templates WHERE organization_id = $1 AND kind = $2`,
+      [orgId, kind],
     );
   } catch {
     return null;
   }
 }
+
+export const getTemplate = getTemplateCopy;
 
 export type TemplateView = {
   defaultIntro: string;
@@ -166,13 +183,21 @@ export type TemplateView = {
 
 export async function listTemplates(
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<TemplateView[]> {
-  const rows = await queryMany<
-    TemplateCopy & { kind: EditableTemplateKind; updatedAt: number }
-  >(
-    database,
-    `SELECT kind, subject, intro, updated_at AS "updatedAt" FROM email_templates`,
-  );
+  const orgId =
+    organizationId ?? (await getDefaultInstallOrganizationId(database));
+  const rows = orgId
+    ? await queryMany<
+        TemplateCopy & { kind: EditableTemplateKind; updatedAt: number }
+      >(
+        database,
+        `SELECT kind, subject, intro, updated_at AS "updatedAt"
+         FROM email_templates
+         WHERE organization_id = $1`,
+        [orgId],
+      )
+    : [];
   const stored = new Map(rows.map((row) => [row.kind, row]));
 
   return EDITABLE_TEMPLATE_KINDS.map((kind) => {
@@ -203,14 +228,26 @@ export class TemplateValidationError extends Error {
 }
 
 /**
- * Saves the wording for one kind. Saving PACTORA's own wording, or empty
- * text, goes back to it.
+ * Saves the wording for one kind in the target organisation. Saving PACTORA's
+ * own wording, or empty text, goes back to it.
  */
 export async function saveTemplate(
   input: { intro: string; kind: EditableTemplateKind; subject: string },
   userId: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<void> {
+  const orgId =
+    organizationId ??
+    (await getPrimaryOrganizationIdForUser(userId, database)) ??
+    (await getDefaultInstallOrganizationId(database));
+
+  if (!orgId) {
+    throw new TemplateValidationError({
+      body: "No organisation found for this template.",
+    });
+  }
+
   const subject = input.subject.trim();
   const intro = input.intro.trim();
   const defaults = DEFAULT_TEMPLATE_COPY[input.kind];
@@ -246,23 +283,27 @@ export async function saveTemplate(
     (!subject && !intro) ||
     (subject === defaults.subject && intro === defaults.intro)
   ) {
-    await database.query(`DELETE FROM email_templates WHERE kind = $1`, [
-      input.kind,
-    ]);
+    await database.query(
+      `DELETE FROM email_templates WHERE organization_id = $1 AND kind = $2`,
+      [orgId, input.kind],
+    );
     return;
   }
 
   await database.query(
     `
-      INSERT INTO email_templates (kind, subject, intro, updated_by_user_id, updated_at)
-      VALUES ($1, $2, $3, $4, $5)
-      ON CONFLICT (kind) DO UPDATE
+      INSERT INTO email_templates (
+        organization_id, kind, subject, intro, updated_by_user_id, updated_at
+      )
+      VALUES ($1, $2, $3, $4, $5, $6)
+      ON CONFLICT (organization_id, kind) DO UPDATE
       SET subject = EXCLUDED.subject,
           intro = EXCLUDED.intro,
           updated_by_user_id = EXCLUDED.updated_by_user_id,
           updated_at = EXCLUDED.updated_at
     `,
     [
+      orgId,
       input.kind,
       subject || defaults.subject,
       intro || defaults.intro,

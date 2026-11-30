@@ -98,6 +98,7 @@ export async function POST(
     const session = await getAuthSessionFromHeaders(request.headers);
     const result = await acceptInvitation(token, body ?? {}, {
       createAccount: createInvitedAccount,
+      sessionToken: session?.session.token ?? null,
       sessionUser: session
         ? { email: session.user.email, id: session.user.id }
         : null,
@@ -108,6 +109,7 @@ export async function POST(
       actorUserId: result.userId,
       event: "invitation_accepted",
       ipAddress,
+      organizationId: result.organizationId,
       targetUserId: result.userId,
     }).catch(() => undefined);
 

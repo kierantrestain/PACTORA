@@ -16,6 +16,6 @@ export async function DELETE(
   const { id, userId } = await context.params;
 
   return handleTeamChange(request, "team_member_remove_failure", (actor) =>
-    removeTeamMember(actor, id, userId),
+    removeTeamMember(actor, id, userId, undefined, actor.organizationId),
   );
 }

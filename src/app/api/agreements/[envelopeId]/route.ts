@@ -72,6 +72,7 @@ export async function PATCH(request: Request, context: AgreementRouteContext) {
       envelopeId,
       input,
       getDb(),
+      { organizationId: session.organizationId },
     );
 
     return NextResponse.json({ agreement }, { headers: noStore, status: 200 });

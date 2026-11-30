@@ -1,7 +1,7 @@
 # PACTORA
 
 <p align="center">
-  An e-signature app for your own organization, on your own Vercel account.<br>
+  A multi-tenant e-signature &amp; agreement platform — run hosted for independent businesses or self-hosted on your own infrastructure.<br>
   Write an agreement or upload a PDF, send signing links, and keep the sealed, signed copy with its audit certificate.
 </p>
 

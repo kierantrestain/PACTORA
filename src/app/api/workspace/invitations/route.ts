@@ -22,7 +22,9 @@ export async function GET(request: Request) {
     return session;
   }
 
-  return NextResponse.json({ invitations: await listInvitations() });
+  return NextResponse.json({
+    invitations: await listInvitations(undefined, session.organizationId),
+  });
 }
 
 export async function POST(request: Request) {
@@ -57,8 +59,13 @@ export async function POST(request: Request) {
 
   try {
     const result = await createInvitation(
-      { id: session.user.id, name: session.user.name },
+      {
+        id: session.user.id,
+        name: session.user.name,
+        role: session.organizationRole,
+      },
       await request.json().catch(() => null),
+      { organizationId: session.organizationId },
     );
 
     return NextResponse.json(result, { status: 201 });

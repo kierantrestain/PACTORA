@@ -13,9 +13,14 @@ export function POST(request: Request, context: RouteContext) {
     async (actor) => {
       const { id } = await context.params;
 
-      return NextResponse.json(await rotateWebhookSecret(actor, id), {
-        headers: noStore,
-      });
+      return NextResponse.json(
+        await rotateWebhookSecret(actor, id, {
+          organizationId: actor.organizationId,
+        }),
+        {
+          headers: noStore,
+        },
+      );
     },
   );
 }

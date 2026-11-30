@@ -1,4 +1,5 @@
 import { toCsv } from "./audit-export.ts";
+import type { Branding } from "./branding.ts";
 import {
   type DbExecutor,
   type DbPool,
@@ -8,6 +9,10 @@ import {
   withTransaction,
 } from "./db/connection.ts";
 import { formatEnvelopeOwner, sharesTeamCondition } from "./envelope-access.ts";
+import {
+  getDefaultInstallOrganizationId,
+  getPrimaryOrganizationIdForUser,
+} from "./organizations.ts";
 import {
   agreementListFiltersSchema,
   type AgreementListFilters,
@@ -22,6 +27,7 @@ import {
 } from "./schemas/agreement.ts";
 import { createEmailService, type EmailService } from "./services/email.ts";
 import { recordSystemAuditEvent } from "./services/system-audit.ts";
+import { getOrganizationBranding } from "./settings.ts";
 import { resolveAppUrl } from "./utils/env.ts";
 
 // Agreements: completed envelopes, looked at as the contracts they are.
@@ -334,38 +340,75 @@ function escapeLike(value: string): string {
     .replaceAll("_", "\\_");
 }
 
+async function resolveAgreementOrgId(
+  userId: string,
+  organizationId: string | undefined,
+  database: DbExecutor,
+): Promise<string> {
+  const resolved =
+    organizationId ??
+    (await getPrimaryOrganizationIdForUser(userId, database)) ??
+    (await getDefaultInstallOrganizationId(database));
+
+  if (!resolved) {
+    throw new AgreementError("No organisation found.", 400);
+  }
+
+  return resolved;
+}
+
 /** The same envelopes as the dashboard's view of the same name. */
-function viewClause(view: AgreementView): string {
+function viewClause(view: AgreementView, orgPlaceholder: string): string {
   switch (view) {
     case "mine":
       return "e.user_id = $1";
     case "team":
-      return `(e.user_id = $1 OR ${sharesTeamCondition("$1", "e")})`;
+      return `(e.user_id = $1 OR ${sharesTeamCondition("$1", "e", orgPlaceholder)})`;
     case "all":
-      // resolveView only gives this view to an administrator; checked here
-      // as well, so no other caller can list everyone's by mistake.
+      // resolveView only gives this view to an organisation administrator;
+      // checked here as well, so no other caller can list everyone's by mistake.
       return `(e.user_id = $1 OR EXISTS (
-        SELECT 1 FROM public."user" viewer
-        WHERE viewer.id = $1 AND viewer.role = 'admin'
+        SELECT 1 FROM public.organization_memberships m
+        WHERE m.organization_id = ${orgPlaceholder}
+          AND m.user_id = $1
+          AND m.role IN ('owner', 'admin')
       ))`;
   }
 }
 
-/** The views someone has, as the dashboard offers them. */
+/** The views someone has within an organisation, as the dashboard offers them. */
 export async function resolveAgreementViews(
   userId: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<AgreementView[]> {
+  const orgId =
+    organizationId ??
+    (await getPrimaryOrganizationIdForUser(userId, database)) ??
+    (await getDefaultInstallOrganizationId(database));
+
+  if (!orgId) {
+    return ["mine"];
+  }
+
   const row = await queryOne<{ isAdmin: boolean; onTeam: boolean }>(
     database,
     `
       SELECT
-        (role = 'admin') AS "isAdmin",
-        EXISTS (SELECT 1 FROM team_members WHERE user_id = $1) AS "onTeam"
-      FROM public."user"
-      WHERE id = $1
+        EXISTS (
+          SELECT 1
+          FROM public.organization_memberships
+          WHERE organization_id = $2
+            AND user_id = $1
+            AND role IN ('owner', 'admin')
+        ) AS "isAdmin",
+        EXISTS (
+          SELECT 1
+          FROM team_members
+          WHERE organization_id = $2 AND user_id = $1
+        ) AS "onTeam"
     `,
-    [userId],
+    [userId, orgId],
   );
 
   return [
@@ -398,7 +441,8 @@ const agreementColumns = `
 const agreementFrom = `
   FROM envelopes e
   JOIN public."user" owner ON owner.id = e.user_id
-  LEFT JOIN agreement_records a ON a.envelope_id = e.id
+  LEFT JOIN agreement_records a
+    ON a.envelope_id = e.id AND a.organization_id = e.organization_id
 `;
 
 /**
@@ -482,14 +526,19 @@ function mapAgreementRow(
 
 async function queryAgreements(
   viewerUserId: string,
+  organizationId: string,
   view: AgreementView,
   filters: AgreementListFilters,
   today: string,
   { limit, offset }: { limit: number; offset: number },
   database: DbExecutor,
 ): Promise<AgreementListItem[]> {
-  const values: unknown[] = [viewerUserId, today];
-  const clauses = ["e.status = 'completed'", viewClause(view)];
+  const values: unknown[] = [viewerUserId, today, organizationId];
+  const clauses = [
+    "e.organization_id = $3",
+    "e.status = 'completed'",
+    viewClause(view, "$3"),
+  ];
   const parameter = (value: unknown) => {
     values.push(value);
     return `$${String(values.length)}`;
@@ -567,6 +616,7 @@ type SummaryRow = {
 
 async function summarizeView(
   viewerUserId: string,
+  organizationId: string,
   view: AgreementView,
   today: string,
   database: DbExecutor,
@@ -581,9 +631,11 @@ async function summarizeView(
         a.renewal_notice_days AS "renewalNoticeDays",
         a.tags
       ${agreementFrom}
-      WHERE e.status = 'completed' AND ${viewClause(view)}
+      WHERE e.organization_id = $2
+        AND e.status = 'completed'
+        AND ${viewClause(view, "$2")}
     `,
-    [viewerUserId],
+    [viewerUserId, organizationId],
   );
   const tags = new Map<string, string>();
 
@@ -618,10 +670,11 @@ async function summarizeView(
  */
 async function resolveView(
   userId: string,
+  organizationId: string,
   filters: AgreementListFilters,
   database: DbExecutor,
 ): Promise<{ view: AgreementView; views: AgreementView[] }> {
-  const views = await resolveAgreementViews(userId, database);
+  const views = await resolveAgreementViews(userId, database, organizationId);
   const requested =
     filters.view ?? (filters.envelopeId ? views.at(-1) : undefined);
 
@@ -640,23 +693,28 @@ export async function listAgreementsForUser(
   userId: string,
   filters: AgreementListFiltersInput = {},
   database: DbExecutor = getDb(),
-  { now = Math.floor(Date.now() / 1000) }: { now?: number } = {},
+  {
+    now = Math.floor(Date.now() / 1000),
+    organizationId,
+  }: { now?: number; organizationId?: string } = {},
 ): Promise<AgreementListResult> {
   const parsed = agreementListFiltersSchema.parse(filters);
+  const orgId = await resolveAgreementOrgId(userId, organizationId, database);
   const today = utcDateFromUnix(now);
-  const { view, views } = await resolveView(userId, parsed, database);
+  const { view, views } = await resolveView(userId, orgId, parsed, database);
   const offset = parsed.cursor ?? 0;
   const [rows, { summary, tags }] = await Promise.all([
     // One more than a page, to tell whether there is a next one.
     queryAgreements(
       userId,
+      orgId,
       view,
       parsed,
       today,
       { limit: parsed.limit + 1, offset },
       database,
     ),
-    summarizeView(userId, view, today, database),
+    summarizeView(userId, orgId, view, today, database),
   ]);
   const hasMore = rows.length > parsed.limit;
 
@@ -676,13 +734,18 @@ export async function listAgreementsForExport(
   userId: string,
   filters: AgreementListFiltersInput = {},
   database: DbExecutor = getDb(),
-  { now = Math.floor(Date.now() / 1000) }: { now?: number } = {},
+  {
+    now = Math.floor(Date.now() / 1000),
+    organizationId,
+  }: { now?: number; organizationId?: string } = {},
 ): Promise<{ agreements: AgreementListItem[]; view: AgreementView }> {
   const parsed = agreementListFiltersSchema.parse(filters);
+  const orgId = await resolveAgreementOrgId(userId, organizationId, database);
   const today = utcDateFromUnix(now);
-  const { view } = await resolveView(userId, parsed, database);
+  const { view } = await resolveView(userId, orgId, parsed, database);
   const agreements = await queryAgreements(
     userId,
+    orgId,
     view,
     parsed,
     today,
@@ -711,7 +774,10 @@ export async function updateAgreementRecord(
   envelopeId: string,
   input: unknown,
   database: DbPool = getDb(),
-  { now = Math.floor(Date.now() / 1000) }: { now?: number } = {},
+  {
+    now = Math.floor(Date.now() / 1000),
+    organizationId,
+  }: { now?: number; organizationId?: string } = {},
 ): Promise<AgreementListItem> {
   const parsed = agreementUpdateSchema.safeParse(input);
 
@@ -722,6 +788,8 @@ export async function updateAgreementRecord(
     );
   }
 
+  const orgId = await resolveAgreementOrgId(userId, organizationId, database);
+
   await withTransaction(async (tx) => {
     // Held until the save is done, so two saves of the same agreement
     // take turns instead of each merging into what the other replaced.
@@ -730,10 +798,10 @@ export async function updateAgreementRecord(
       `
         SELECT status
         FROM envelopes
-        WHERE id = $1 AND user_id = $2
+        WHERE id = $1 AND user_id = $2 AND organization_id = $3
         FOR NO KEY UPDATE
       `,
-      [envelopeId, userId],
+      [envelopeId, userId, orgId],
     );
 
     if (!envelope) {
@@ -761,9 +829,9 @@ export async function updateAgreementRecord(
           tags,
           notes
         FROM agreement_records
-        WHERE envelope_id = $1
+        WHERE envelope_id = $1 AND organization_id = $2
       `,
-      [envelopeId],
+      [envelopeId, orgId],
     );
     const next = mergeAgreementDetails(current, parsed.data);
 
@@ -781,12 +849,12 @@ export async function updateAgreementRecord(
     await tx.query(
       `
         INSERT INTO agreement_records (
-          envelope_id, counterparty, contract_value_cents, currency,
-          effective_date, end_date, renewal_notice_days, auto_renews, tags,
-          notes, created_at, updated_at, updated_by
+          envelope_id, organization_id, counterparty, contract_value_cents,
+          currency, effective_date, end_date, renewal_notice_days, auto_renews,
+          tags, notes, created_at, updated_at, updated_by
         ) VALUES (
-          $1, $2, $3, $4, $5::date, $6::date, $7, $8, $9::text[], $10, $11,
-          $11, $12
+          $1, $2, $3, $4, $5, $6::date, $7::date, $8, $9, $10::text[], $11, $12,
+          $12, $13
         )
         ON CONFLICT (envelope_id) DO UPDATE SET
           counterparty = EXCLUDED.counterparty,
@@ -803,6 +871,7 @@ export async function updateAgreementRecord(
       `,
       [
         envelopeId,
+        orgId,
         next.counterparty,
         next.contractValueCents,
         next.currency,
@@ -828,6 +897,7 @@ export async function updateAgreementRecord(
           createdAt: now,
           event: "agreement_metadata_changed",
           metadata: { changes, envelopeId },
+          organizationId: orgId,
         },
         tx,
       );
@@ -836,6 +906,7 @@ export async function updateAgreementRecord(
 
   const [saved] = await queryAgreements(
     userId,
+    orgId,
     "mine",
     agreementListFiltersSchema.parse({ envelopeId }),
     utcDateFromUnix(now),
@@ -996,6 +1067,7 @@ type DueRenewalRow = {
   counterparty: string | null;
   endDate: string;
   envelopeId: string;
+  organizationId?: string;
   ownerEmail: string;
   ownerName: string | null;
   renewalNoticeDays: number;
@@ -1015,6 +1087,7 @@ async function listDueRenewals(
     `
       SELECT
         e.id AS "envelopeId",
+        e.organization_id AS "organizationId",
         e.title,
         u.email AS "ownerEmail",
         u.name AS "ownerName",
@@ -1023,7 +1096,8 @@ async function listDueRenewals(
         a.renewal_notice_days AS "renewalNoticeDays",
         a.auto_renews AS "autoRenews"
       FROM envelopes e
-      JOIN agreement_records a ON a.envelope_id = e.id
+      JOIN agreement_records a
+        ON a.envelope_id = e.id AND a.organization_id = e.organization_id
       JOIN public."user" u ON u.id = e.user_id
       WHERE e.status = 'completed'
         AND a.end_date IS NOT NULL
@@ -1041,6 +1115,7 @@ export function buildRenewalReminder(
   agreement: DueRenewalRow,
   today: string,
   appUrl: string | undefined,
+  branding?: Branding,
 ) {
   const days = daysBetween(today, agreement.endDate);
   const endsOn = formatLongCalendarDate(agreement.endDate);
@@ -1056,8 +1131,12 @@ export function buildRenewalReminder(
   const link = appUrl
     ? `${appUrl}/agreements?envelope=${encodeURIComponent(agreement.envelopeId)}`
     : null;
+  const orgLine = branding?.organizationName
+    ? `${branding.organizationName} — `
+    : "";
 
   return {
+    envelopeId: agreement.envelopeId,
     subject: agreement.autoRenews
       ? `"${agreement.title}" renews ${days === 0 ? "today" : `on ${formatCalendarDate(agreement.endDate)}`}`
       : `"${agreement.title}" ends ${days === 0 ? "today" : `on ${formatCalendarDate(agreement.endDate)}`}`,
@@ -1069,7 +1148,7 @@ export function buildRenewalReminder(
         ? `"${agreement.title}"${withWhom} renews automatically ${when}. If you mean to cancel or change it, check how much notice it needs and give it now.`
         : `"${agreement.title}"${withWhom} ends ${when}. If it should go on, now is the time to agree a renewal.`,
       "",
-      `This reminder was set for ${String(agreement.renewalNoticeDays)} ${agreement.renewalNoticeDays === 1 ? "day" : "days"} before the end date. You can change the dates and the notice period on the Agreements page.`,
+      `${orgLine}This reminder was set for ${String(agreement.renewalNoticeDays)} ${agreement.renewalNoticeDays === 1 ? "day" : "days"} before the end date. You can change the dates and the notice period on the Agreements page.`,
       ...(link ? ["", link] : []),
     ].join("\n"),
     to: agreement.ownerEmail,
@@ -1111,6 +1190,7 @@ export async function sendDueRenewalReminders(
   let service = emailService;
   // Made only when there is something to send.
   const getEmailService = () => (service ??= createEmailService());
+  const brandingByOrg = new Map<string, Branding | undefined>();
 
   for (const agreement of due) {
     if (Date.now() >= stopAt) {
@@ -1136,8 +1216,25 @@ export async function sendDueRenewalReminders(
         continue;
       }
 
+      let branding: Branding | undefined;
+
+      if (agreement.organizationId) {
+        if (!brandingByOrg.has(agreement.organizationId)) {
+          brandingByOrg.set(
+            agreement.organizationId,
+            await getOrganizationBranding(
+              agreement.organizationId,
+              process.env,
+              database,
+            ).catch(() => undefined),
+          );
+        }
+
+        branding = brandingByOrg.get(agreement.organizationId);
+      }
+
       await getEmailService().send(
-        buildRenewalReminder(agreement, today, link),
+        buildRenewalReminder(agreement, today, link, branding),
         {
           idempotencyKey: `agreement-renewal/${agreement.envelopeId}/${agreement.endDate}`,
         },

@@ -1,13 +1,13 @@
 import { NextResponse } from "next/server";
 
-import { requireAdminSession } from "../auth/admin.ts";
+import { requireOrgAdminSession } from "../auth/tenant.ts";
 import { logRouteError } from "../security/logging.ts";
 import {
   getClientIpAddress,
   getRequestPathname,
   getRequestUserAgent,
 } from "../security/request.ts";
-import { getSettings } from "../settings.ts";
+import { getOrganizationSettings } from "../settings.ts";
 import { WebhookEndpointError, type WebhookActor } from "./endpoints.ts";
 
 // What every /api/admin/webhooks route shares: administrators only, not on
@@ -41,7 +41,7 @@ export async function handleWebhookAdmin(
   let userId: string | null = null;
 
   try {
-    const sessionResult = await requireAdminSession(request);
+    const sessionResult = await requireOrgAdminSession(request);
 
     if (sessionResult instanceof Response) {
       // A refusal is not cached either.
@@ -51,7 +51,7 @@ export async function handleWebhookAdmin(
 
     userId = sessionResult.user.id;
 
-    if ((await getSettings()).hosted) {
+    if ((await getOrganizationSettings(sessionResult.organizationId)).hosted) {
       return NextResponse.json(
         { error: words.hosted },
         { headers: noStore, status: 400 },
@@ -61,6 +61,7 @@ export async function handleWebhookAdmin(
     const response = await run({
       email: sessionResult.user.email,
       ipAddress,
+      organizationId: sessionResult.organizationId,
       userAgent: getRequestUserAgent(request.headers),
       userId: sessionResult.user.id,
     });

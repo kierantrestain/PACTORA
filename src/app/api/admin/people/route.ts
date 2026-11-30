@@ -20,7 +20,14 @@ export async function GET(request: Request) {
     const search = new URL(request.url).searchParams.get("search") ?? "";
 
     return NextResponse.json(
-      { ...(await listPeople({ search })), you: sessionResult.user.id },
+      {
+        ...(await listPeople({
+          organizationId: sessionResult.organizationId,
+          search,
+        })),
+        actorRole: sessionResult.organizationRole,
+        you: sessionResult.user.id,
+      },
       { headers: { "cache-control": "private, no-store" } },
     );
   } catch (error) {

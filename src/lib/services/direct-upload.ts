@@ -40,6 +40,7 @@ type AuthorizeDirectUploadInput = {
   body: unknown;
   /** Replaced in tests, where there is no Blob store to ask. */
   issueToken?: IssueUploadToken;
+  organizationId?: string;
   request: Request;
   userId: string;
 };
@@ -90,6 +91,7 @@ function parseGenerateUrlEvent(body: unknown): GenerateUrlEvent {
 export async function authorizeDirectUpload({
   body,
   issueToken = issueSignedToken,
+  organizationId,
   request,
   userId,
 }: AuthorizeDirectUploadInput) {
@@ -104,7 +106,7 @@ export async function authorizeDirectUpload({
         );
       }
 
-      if (!isPendingUploadKey(pathname, userId)) {
+      if (!isPendingUploadKey(pathname, userId, organizationId)) {
         throw new DirectUploadRequestError("Invalid upload destination.");
       }
 

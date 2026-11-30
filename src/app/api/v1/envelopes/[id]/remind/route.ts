@@ -15,14 +15,24 @@ export async function POST(request: Request, context: Context) {
     "write",
     "api_envelope_remind_failure",
     async ({ actor }) => {
-      await sendManualEnvelopeNudge(actor.userId, id, {
-        ipAddress: actor.ipAddress,
-        senderEmail: actor.email,
-        senderName: actor.name.trim() ? actor.name : actor.email,
-        userAgent: actor.userAgent,
-      });
+      await sendManualEnvelopeNudge(
+        actor.userId,
+        id,
+        {
+          ipAddress: actor.ipAddress,
+          senderEmail: actor.email,
+          senderName: actor.name.trim() ? actor.name : actor.email,
+          userAgent: actor.userAgent,
+        },
+        { organizationId: actor.organizationId },
+      );
 
-      const envelope = await getApiEnvelope(actor.userId, id);
+      const envelope = await getApiEnvelope(
+        actor.userId,
+        id,
+        undefined,
+        actor.organizationId,
+      );
 
       return envelope
         ? apiJson(envelope)

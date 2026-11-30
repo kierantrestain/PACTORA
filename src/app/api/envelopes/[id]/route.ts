@@ -25,6 +25,7 @@ export async function DELETE(request: Request, context: EnvelopeRouteContext) {
   try {
     const envelope = await deleteDraftEnvelope(session.user.id, id, {
       database: getDb(),
+      organizationId: session.organizationId,
     });
 
     return NextResponse.json(

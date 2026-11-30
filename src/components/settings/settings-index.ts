@@ -97,7 +97,11 @@ export function isSettingsSectionId(value: string): value is SettingsSectionId {
   return (SETTINGS_SECTION_IDS as readonly string[]).includes(value);
 }
 
-export type SettingsViewer = { hosted: boolean; isAdmin: boolean };
+export type SettingsViewer = {
+  hosted: boolean;
+  isAdmin: boolean;
+  isPlatformAdmin?: boolean;
+};
 
 export function canOpenSection(
   section: SettingsSection,
@@ -131,6 +135,8 @@ export type SettingsSearchItem = {
   /** Other words people may search with. */
   keywords: string;
   label: string;
+  /** Only platform administrators see it. */
+  platformAdminOnly?: true;
   section: SettingsSectionId;
 };
 
@@ -154,6 +160,12 @@ export const SETTINGS_SEARCH_INDEX: readonly SettingsSearchItem[] = [
     section: "profile",
   },
   {
+    anchor: "workspace-licence",
+    keywords: "licence license plan tier entitlement hosted perpetual slug id",
+    label: "Organisation and licence",
+    section: "workspace",
+  },
+  {
     anchor: "workspace-name",
     keywords: "organization organisation company name",
     label: "Workspace name",
@@ -163,6 +175,12 @@ export const SETTINGS_SEARCH_INDEX: readonly SettingsSearchItem[] = [
     anchor: "support-address",
     keywords: "support contact help reply email",
     label: "Support address",
+    section: "workspace",
+  },
+  {
+    anchor: "invitation-domains",
+    keywords: "invitation domains restrict invite email domain policy",
+    label: "Invitation domain restrictions",
     section: "workspace",
   },
   {
@@ -292,6 +310,12 @@ export const SETTINGS_SEARCH_INDEX: readonly SettingsSearchItem[] = [
     section: "data",
   },
   {
+    anchor: "organization-export",
+    keywords: "export download json organisation organization data portability",
+    label: "Organisation data export",
+    section: "data",
+  },
+  {
     anchor: "backups",
     keywords: "backup restore",
     label: "Backups",
@@ -326,6 +350,7 @@ export const SETTINGS_SEARCH_INDEX: readonly SettingsSearchItem[] = [
     anchor: "updates",
     keywords: "version update upgrade release",
     label: "Software updates",
+    platformAdminOnly: true,
     section: "advanced",
   },
 ];
@@ -364,7 +389,11 @@ export function searchSettings(
   const allowed = new Set(visibleSections(viewer).map((section) => section.id));
 
   return SETTINGS_SEARCH_INDEX.filter((item) => {
-    if (!allowed.has(item.section) || (item.adminOnly && !viewer.isAdmin)) {
+    if (
+      !allowed.has(item.section) ||
+      (item.adminOnly && !viewer.isAdmin) ||
+      (item.platformAdminOnly && !viewer.isPlatformAdmin)
+    ) {
       return false;
     }
 

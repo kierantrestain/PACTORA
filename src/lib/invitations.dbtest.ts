@@ -224,12 +224,19 @@ test("an administrator invitation promotes the invited person", async () => {
     { name: "Second Admin", password: "a long enough passphrase" },
     { createAccount: accountCreator(), database },
   );
-  const row = await database.query<{ role: string }>(
-    `select role from public."user" where id = $1`,
-    [accepted.userId],
+  const membership = await database.query<{
+    is_platform_admin: boolean;
+    org_role: string;
+  }>(
+    `select m.role as org_role, u.is_platform_admin
+       from public.organization_memberships m
+       join public."user" u on u.id = m.user_id
+      where m.user_id = $1 and m.organization_id = $2`,
+    [accepted.userId, accepted.organizationId],
   );
 
-  assert.equal(row.rows[0]!.role, "admin");
+  assert.equal(membership.rows[0]!.org_role, "admin");
+  assert.equal(membership.rows[0]!.is_platform_admin, false);
 });
 
 test("expired, withdrawn and replaced invitations do not work", async () => {

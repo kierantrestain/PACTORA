@@ -19,7 +19,7 @@ import {
   getRequestPathname,
   getRequestUserAgent,
 } from "@/lib/security/request";
-import { getSettings } from "@/lib/settings";
+import { getOrganizationSettings } from "@/lib/settings";
 
 const noStore = { "cache-control": "private, no-store" };
 
@@ -33,7 +33,10 @@ export async function GET(request: Request) {
     return sessionResult;
   }
 
-  return NextResponse.json({ keys: await listApiKeys() }, { headers: noStore });
+  return NextResponse.json(
+    { keys: await listApiKeys(undefined, sessionResult.organizationId) },
+    { headers: noStore },
+  );
 }
 
 export async function POST(request: Request) {
@@ -57,7 +60,7 @@ export async function POST(request: Request) {
     return rateLimitResponse;
   }
 
-  if ((await getSettings()).hosted) {
+  if ((await getOrganizationSettings(session.organizationId)).hosted) {
     return NextResponse.json(
       { error: "API keys are for self-hosted installs." },
       { headers: noStore, status: 400 },
@@ -88,10 +91,13 @@ export async function POST(request: Request) {
       {
         email: session.user.email,
         ipAddress: getClientIpAddress(request.headers),
+        organizationId: session.organizationId,
         userAgent: getRequestUserAgent(request.headers),
         userId: session.user.id,
       },
       { expiresInDays, name, scope },
+      undefined,
+      session.organizationId,
     );
 
     return NextResponse.json(created, { headers: noStore, status: 201 });

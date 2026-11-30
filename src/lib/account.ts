@@ -15,6 +15,7 @@ import {
   queryOne,
   withTransaction,
 } from "./db/connection.ts";
+import { getPrimaryOrganizationIdForUser } from "./organizations.ts";
 import { ROLE_CHANGE_LOCK_ID } from "./people.ts";
 import {
   ACCOUNT_CLOSURE_EXPORT_WINDOW_DAYS,
@@ -24,7 +25,7 @@ import { resolvePublicSupportAddress } from "./public-contact.ts";
 import type { RequestClient } from "./security/request.ts";
 import { createEmailService } from "./services/email.ts";
 import { recordSystemAuditEvent } from "./services/system-audit.ts";
-import { getBranding } from "./settings.ts";
+import { getBranding, getOrganizationBranding } from "./settings.ts";
 import { isHostedMode, type EnvSource } from "./utils/env.ts";
 
 type SenderAccountRow = {
@@ -43,6 +44,7 @@ type RequestAccountClosureOptions = {
   client?: RequestClient;
   database?: DbExecutor;
   env?: EnvSource;
+  organizationId?: string;
 };
 
 type AccountClosureRequestResult = {
@@ -202,8 +204,8 @@ export const LAST_ADMIN_CLOSURE_MESSAGE =
   "You are the only administrator. Make someone else an administrator first, then close your account.";
 
 /**
- * Why this account may not be closed, or null when it may: the last
- * administrator would leave the install with nobody to run it.
+ * Why this account may not be closed, or null when it may: the sole active
+ * owner of an organisation would leave it with nobody able to administer it.
  */
 export async function accountClosureBlock(
   user: { id: string },
@@ -215,6 +217,45 @@ export async function accountClosureBlock(
     return null;
   }
 
+  const membershipCheck = await queryOne<{
+    has_memberships: boolean;
+    is_sole_owner: boolean;
+  }>(
+    database,
+    `
+      SELECT
+        EXISTS (
+          SELECT 1
+          FROM public.organization_memberships
+          WHERE user_id = $1
+        ) AS has_memberships,
+        EXISTS (
+          SELECT 1
+          FROM public.organization_memberships m
+          WHERE m.user_id = $1
+            AND m.role = 'owner'
+            AND NOT EXISTS (
+              SELECT 1
+              FROM public.organization_memberships other
+              WHERE other.organization_id = m.organization_id
+                AND other.user_id <> $1
+                AND other.role = 'owner'
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM account_closure_requests c
+                  WHERE c.user_id = other.user_id
+                )
+            )
+        ) AS is_sole_owner
+    `,
+    [user.id],
+  );
+
+  if (membershipCheck?.has_memberships) {
+    return membershipCheck.is_sole_owner ? LAST_ADMIN_CLOSURE_MESSAGE : null;
+  }
+
+  // Fallback for legacy single-tenant records created without memberships.
   const row = await queryOne<{ has_other_admin: boolean; role: string }>(
     database,
     `
@@ -282,6 +323,7 @@ export async function requestAccountClosure(
     client = {},
     database = getDb(),
     env = process.env,
+    organizationId,
   }: RequestAccountClosureOptions = {},
 ): Promise<AccountClosureRequestResult> {
   buildClosureValidationError(input);
@@ -310,6 +352,12 @@ export async function requestAccountClosure(
     : await guardAndSchedule(database);
 
   if (!closureSchedule.alreadyQueued) {
+    const resolvedOrgId =
+      organizationId ??
+      (await getPrimaryOrganizationIdForUser(userId, database).catch(
+        () => null,
+      ));
+
     await recordSystemAuditEvent(
       {
         actorEmail: account.email,
@@ -317,6 +365,7 @@ export async function requestAccountClosure(
         event: "account_closure_requested",
         ipAddress: client.ipAddress ?? null,
         metadata: { purgeAfterAt: closureSchedule.purgeAfterAt },
+        organizationId: resolvedOrgId ?? null,
         targetUserId: userId,
         userAgent: client.userAgent ?? null,
       },
@@ -337,7 +386,9 @@ export async function requestAccountClosure(
     try {
       const emailService = createEmailService({ env });
       const supportAddress = await resolvePublicSupportAddress(env);
-      const { productName } = await getBranding(env);
+      const { productName } = resolvedOrgId
+        ? await getOrganizationBranding(resolvedOrgId, env, database)
+        : await getBranding(env);
 
       await emailService.send({
         replyTo: account.email,

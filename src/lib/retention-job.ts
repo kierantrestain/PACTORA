@@ -138,11 +138,13 @@ export async function runRetentionJob({
   caller,
   database = getDb(),
   emailService,
+  env = process.env,
   storageService,
 }: {
   caller: Exclude<RetentionCaller, "denied">;
   database?: DbPool;
   emailService?: EmailService;
+  env?: EnvSource;
   storageService?: StorageService;
 }): Promise<RetentionJobOutcome> {
   if (caller === "anonymous") {
@@ -180,6 +182,7 @@ export async function runRetentionJob({
     const summary = await runRetentionSweep({
       database,
       emailService,
+      env,
       storageService,
     });
 

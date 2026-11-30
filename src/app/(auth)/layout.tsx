@@ -4,14 +4,13 @@ import { connection } from "next/server";
 
 import { AuthShell } from "@/components/layout/auth-shell";
 import { BrandingProvider } from "@/components/layout/branding-provider";
-import { getInstallMetadata } from "@/lib/install";
 import { buildBranding, type Branding } from "@/lib/branding";
 import { ServiceConfigurationError } from "@/lib/services/service-config";
-import { getBranding, resolveSettings } from "@/lib/settings";
+import { getPublicAuthBranding, resolveSettings } from "@/lib/settings";
 
 async function loadBranding(): Promise<Branding> {
   try {
-    return await getBranding();
+    return await getPublicAuthBranding();
   } catch (error) {
     // No database connected: the sign-up page says so, under the
     // product's own name.
@@ -26,7 +25,25 @@ async function loadBranding(): Promise<Branding> {
 export async function generateMetadata(): Promise<Metadata> {
   await connection();
 
-  return getInstallMetadata();
+  let branding: Branding;
+
+  try {
+    branding = await getPublicAuthBranding();
+  } catch {
+    return {};
+  }
+
+  if (branding.hosted) {
+    return {};
+  }
+
+  return {
+    description: `Send and sign documents with ${branding.productName}.`,
+    title: {
+      default: branding.productName,
+      template: `%s · ${branding.productName}`,
+    },
+  };
 }
 
 export default async function UnauthenticatedLayout({

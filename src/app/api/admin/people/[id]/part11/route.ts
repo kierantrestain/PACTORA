@@ -60,6 +60,7 @@ export async function POST(request: Request, context: PersonRouteContext) {
   const actor = {
     email: session.user.email,
     ipAddress: getClientIpAddress(request.headers),
+    organizationId: session.organizationId,
     userAgent: getRequestUserAgent(request.headers),
     userId: session.user.id,
   };
@@ -69,13 +70,19 @@ export async function POST(request: Request, context: PersonRouteContext) {
     switch (body?.action) {
       case "verify":
       case "revoke":
-        await setIdentityVerification(actor, id, {
-          note: typeof body.note === "string" ? body.note : null,
-          verified: body.action === "verify",
-        });
+        await setIdentityVerification(
+          actor,
+          id,
+          {
+            note: typeof body.note === "string" ? body.note : null,
+            verified: body.action === "verify",
+          },
+          undefined,
+          session.organizationId,
+        );
         break;
       case "unlock":
-        await unlockSigning(actor, id);
+        await unlockSigning(actor, id, undefined, session.organizationId);
         break;
       default:
         return NextResponse.json(
@@ -85,7 +92,14 @@ export async function POST(request: Request, context: PersonRouteContext) {
     }
 
     return NextResponse.json(
-      { ...(await listPeople({ search })), you: session.user.id },
+      {
+        ...(await listPeople({
+          organizationId: session.organizationId,
+          search,
+        })),
+        actorRole: session.organizationRole,
+        you: session.user.id,
+      },
       { headers: noStore },
     );
   } catch (error) {

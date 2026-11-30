@@ -65,6 +65,7 @@ type ClaimedDelivery = {
   envelopeId: string | null;
   eventType: string;
   id: string;
+  organizationId: string;
   /**
    * The lease this drain took. Every write about this try checks it is
    * still the one on the row, so a try that outlived its lease (and was
@@ -97,7 +98,7 @@ export async function buildWebhookPayload(
     | "envelopeId"
     | "eventType"
     | "signerId"
-  >,
+  > & { organizationId?: string },
   database: DbExecutor = getDb(),
 ): Promise<WebhookPayload | null> {
   if (!delivery.envelopeId) {
@@ -106,7 +107,11 @@ export async function buildWebhookPayload(
 
   const found = await getApiEnvelopeWithOwner(delivery.envelopeId, database);
 
-  if (!found) {
+  if (
+    !found ||
+    (delivery.organizationId !== undefined &&
+      found.organizationId !== delivery.organizationId)
+  ) {
     return null;
   }
 
@@ -140,6 +145,7 @@ export async function buildWebhookPayload(
 /** What sendOne needs of a delivery `c` and its endpoint `e`. */
 const CLAIMED_COLUMNS = `
   c.id,
+  c.organization_id AS "organizationId",
   c.event_type AS "eventType",
   c.envelope_id AS "envelopeId",
   c.audit_event_id AS "auditEventId",
@@ -186,7 +192,9 @@ async function claimDueDeliveries(
       WITH due AS (
         SELECT d.id
         FROM webhook_deliveries d
-        JOIN webhook_endpoints e ON e.id = d.endpoint_id
+        JOIN webhook_endpoints e
+          ON e.id = d.endpoint_id
+         AND e.organization_id = d.organization_id
         WHERE d.status = 'pending'
           AND d.next_attempt_at <= $1
           AND (d.locked_until IS NULL OR d.locked_until <= $1)
@@ -206,7 +214,9 @@ async function claimDueDeliveries(
       )
       SELECT ${CLAIMED_COLUMNS}
       FROM claimed c
-      JOIN webhook_endpoints e ON e.id = c.endpoint_id
+      JOIN webhook_endpoints e
+        ON e.id = c.endpoint_id
+       AND e.organization_id = c.organization_id
       LEFT JOIN audit_events a ON a.id = c.audit_event_id
       ORDER BY c.next_attempt_at, c.id
     `,
@@ -287,8 +297,8 @@ async function envelopeExists(
 ): Promise<boolean> {
   const row = await queryOne<{ id: string }>(
     database,
-    `SELECT id FROM envelopes WHERE id = $1`,
-    [delivery.envelopeId],
+    `SELECT id FROM envelopes WHERE id = $1 AND organization_id = $2`,
+    [delivery.envelopeId, delivery.organizationId],
   );
 
   return row !== null;
@@ -491,7 +501,9 @@ export async function hasDueWebhookDeliveries(
         SELECT EXISTS (
           SELECT 1
           FROM webhook_deliveries d
-          JOIN webhook_endpoints e ON e.id = d.endpoint_id
+          JOIN webhook_endpoints e
+            ON e.id = d.endpoint_id
+           AND e.organization_id = d.organization_id
           WHERE d.status = 'pending' AND d.next_attempt_at <= $1
             AND (d.locked_until IS NULL OR d.locked_until <= $1)
             AND d.attempts < $2
@@ -545,7 +557,11 @@ export function scheduleWebhookDrainIfDue() {
  */
 export async function sendTestWebhook(
   endpointId: string,
-  options: { database?: DbExecutor; env?: EnvSource } = {},
+  options: {
+    database?: DbExecutor;
+    env?: EnvSource;
+    organizationId?: string;
+  } = {},
 ): Promise<{
   id: string;
   lastError: string | null;
@@ -569,18 +585,23 @@ export async function sendTestWebhook(
     `
       WITH inserted AS (
         INSERT INTO webhook_deliveries (
-          id, endpoint_id, event_type, payload, status, attempts,
-          next_attempt_at, locked_until, created_at, updated_at
+          id, organization_id, endpoint_id, event_type, payload, status,
+          attempts, next_attempt_at, locked_until, created_at, updated_at
         )
-        SELECT $1::text, id, $3::text, $4::text, 'pending', $5::integer,
-          $6::bigint, $6::bigint + $7::bigint, $6::bigint, $6::bigint
+        SELECT $1::text, organization_id, id, $3::text, $4::text, 'pending',
+          $5::integer, $6::bigint, $6::bigint + $7::bigint, $6::bigint,
+          $6::bigint
         FROM webhook_endpoints
-        WHERE id = $2::text AND enabled
+        WHERE id = $2::text
+          AND enabled
+          AND ($8::text IS NULL OR organization_id = $8::text)
         RETURNING *
       )
       SELECT ${CLAIMED_COLUMNS}
       FROM inserted c
-      JOIN webhook_endpoints e ON e.id = c.endpoint_id
+      JOIN webhook_endpoints e
+        ON e.id = c.endpoint_id
+       AND e.organization_id = c.organization_id
       LEFT JOIN audit_events a ON a.id = c.audit_event_id
     `,
     [
@@ -591,6 +612,7 @@ export async function sendTestWebhook(
       MAX_ATTEMPTS,
       now,
       LEASE_SECONDS,
+      options.organizationId ?? null,
     ],
   );
 

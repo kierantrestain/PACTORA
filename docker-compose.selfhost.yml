@@ -36,6 +36,9 @@ services:
       DATABASE_URL: postgres://pactora:${POSTGRES_PASSWORD}@db:5432/pactora
       APP_URL: ${APP_URL:?Set APP_URL to the address people open}
       BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?Set BETTER_AUTH_SECRET}
+      # Dedicated single-organisation self-hosted deployment model.
+      # Set "hosted" only for a multi-tenant public SaaS deployment.
+      PACTORA_DEPLOYMENT_MODE: ${PACTORA_DEPLOYMENT_MODE:-self-hosted}
       # Outgoing email for sign-in and invitations. Mailboxes for agreements
       # are connected in Settings, Email & Integrations.
       PLATFORM_SMTP_URL: ${PLATFORM_SMTP_URL:-}

@@ -1,5 +1,5 @@
 import { getDb, queryOne, type DbPool } from "../db/connection.ts";
-import { getBranding } from "../settings.ts";
+import { getBranding, getOrganizationBranding } from "../settings.ts";
 import { type EnvSource } from "../utils/env.ts";
 import { escapeHtml } from "../utils/html.ts";
 import {
@@ -23,14 +23,16 @@ export async function disconnectAccount(
   options: OAuthOptions & { database?: DbPool } = {},
 ): Promise<{ note: string | null; revoked: boolean }> {
   const database = options.database ?? getDb();
+  const orgId = options.organizationId ?? actor.organizationId;
   const account = await requireManagedAccount(
     actor.userId,
     accountId,
     database,
+    orgId,
   );
   const revocation = await revokeAccountGrant(account, options);
 
-  await deleteAccountRow(actor, account.id, database);
+  await deleteAccountRow(actor, account.id, database, account.organizationId);
 
   return revocation;
 }
@@ -45,27 +47,46 @@ export async function settleConnectedAccount(
   actor: AccountActor,
   accountId: string,
   database: DbPool = getDb(),
+  organizationId?: string,
 ): Promise<void> {
-  const account = await loadAccount(accountId, database);
+  const account = await loadAccount(
+    accountId,
+    database,
+    organizationId ?? actor.organizationId,
+  );
 
   if (!account) {
     return;
   }
 
   if (account.scope === "personal" && account.ownerUserId === actor.userId) {
-    if (!(await getPreferredAccountId(actor.userId, database))) {
-      await setPreferredAccount(actor.userId, account.id, database);
+    if (
+      !(await getPreferredAccountId(
+        actor.userId,
+        database,
+        account.organizationId,
+      ))
+    ) {
+      await setPreferredAccount(
+        actor.userId,
+        account.id,
+        database,
+        account.organizationId,
+      );
     }
   } else if (account.scope === "organization") {
     const existingDefault = await queryOne<{ id: string }>(
       database,
-      `SELECT id FROM email_accounts WHERE is_default`,
+      `SELECT id FROM email_accounts WHERE organization_id = $1 AND is_default`,
+      [account.organizationId],
     );
 
     if (!existingDefault) {
       await database.query(
-        `UPDATE email_accounts SET is_default = true, shared_with = 'everyone', updated_at = $2 WHERE id = $1`,
-        [account.id, Math.floor(Date.now() / 1000)],
+        `UPDATE email_accounts
+         SET is_default = true, shared_with = 'everyone', updated_at = $2
+         WHERE id = $1 AND organization_id = $3`,
+        [account.id, Math.floor(Date.now() / 1000), account.organizationId],
       );
     }
   }
@@ -78,9 +99,14 @@ export async function buildAccountTestMessage(
   actor: AccountActor,
   accountId: string,
   env: EnvSource = process.env,
+  organizationId?: string,
 ) {
-  const branding = await getBranding(env);
-  const account = await loadAccount(accountId);
+  const orgId = organizationId ?? actor.organizationId;
+  const account = await loadAccount(accountId, getDb(), orgId);
+  const resolvedOrgId = account?.organizationId ?? orgId;
+  const branding = resolvedOrgId
+    ? await getOrganizationBranding(resolvedOrgId, env)
+    : await getBranding(env);
   const mailbox = account?.emailAddress ?? "your mailbox";
 
   return {
@@ -89,6 +115,7 @@ export async function buildAccountTestMessage(
       `<p>Hi ${escapeHtml(actor.name)},</p>`,
       `<p>This test message was sent by ${escapeHtml(branding.productName)} through ${escapeHtml(mailbox)}. If you are reading it, this mailbox can send your agreements.</p>`,
     ].join(""),
+    organizationId: resolvedOrgId,
     senderUserId: actor.userId,
     subject: `Test email from ${branding.productName}`,
     template: "test_email" as const,

@@ -12,7 +12,7 @@ import {
   type SettingsSectionId,
 } from "@/components/settings/settings-index";
 import type {
-  OrganizationSettingsField,
+  OrganizationSettingsErrorField,
   OrganizationSettingsView,
 } from "@/lib/organization-settings";
 
@@ -25,12 +25,16 @@ const GENERIC_ERROR_MESSAGE = "Something went wrong. Please try again.";
 
 /** Where each field is edited, to point at it when a save is refused. */
 const FIELD_SECTIONS: Record<
-  OrganizationSettingsField,
+  OrganizationSettingsErrorField,
   { anchor: string; section: SettingsSectionId }
 > = {
   allowedEmailDomains: { anchor: "signup-rule", section: "workspace" },
   brandColor: { anchor: "brand-color", section: "branding" },
   consentDisclosure: { anchor: "disclosure", section: "documents" },
+  invitationAllowedDomains: {
+    anchor: "invitation-domains",
+    section: "workspace",
+  },
   organizationName: { anchor: "workspace-name", section: "workspace" },
   privacyUrl: { anchor: "legal-links", section: "workspace" },
   retentionDays: { anchor: "retention", section: "data" },
@@ -40,7 +44,7 @@ const FIELD_SECTIONS: Record<
   termsUrl: { anchor: "legal-links", section: "workspace" },
 };
 
-type Errors = Partial<Record<OrganizationSettingsField, string>>;
+type Errors = Partial<Record<OrganizationSettingsErrorField, string>>;
 
 type SettingsResponse = {
   error?: string;
@@ -87,6 +91,7 @@ export function useOrganizationForm(
           brandColor: values.brandColor,
           consentDisclosure: values.consentDisclosure,
           consentDisclosureAcknowledged: disclosureNoticeAgreed,
+          invitationAllowedDomains: values.invitationAllowedDomains ?? "",
           organizationName: values.organizationName,
           privacyUrl: values.privacyUrl,
           retentionDays: values.retentionDays,
@@ -128,7 +133,7 @@ export function useOrganizationForm(
   }
 
   // Refusals about fields another section edits, with a link to them.
-  const elsewhere = (Object.keys(errors) as OrganizationSettingsField[])
+  const elsewhere = (Object.keys(errors) as OrganizationSettingsErrorField[])
     .filter(
       (field) => errors[field] && FIELD_SECTIONS[field].section !== section,
     )

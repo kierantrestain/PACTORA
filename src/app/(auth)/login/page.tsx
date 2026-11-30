@@ -6,6 +6,7 @@ import { getOAuthLoginProviders } from "@/lib/auth/oauth-providers";
 import { redirectIfSignedIn } from "@/lib/auth/server";
 import { readPasswordSignInPolicy, readSsoConfig } from "@/lib/auth/sso";
 import { redirectToSetupIfNeeded } from "@/lib/install";
+import { isMultiTenantHosted } from "@/lib/utils/env";
 
 export const metadata: Metadata = { title: "Sign in" };
 
@@ -30,7 +31,9 @@ export default async function LoginPage({ searchParams }: LoginPageProps) {
     redirect("/reset-password?error=INVALID_TOKEN");
   }
 
-  await redirectToSetupIfNeeded();
+  if (!isMultiTenantHosted()) {
+    await redirectToSetupIfNeeded();
+  }
 
   if (!params.error) {
     await redirectIfSignedIn();

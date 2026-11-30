@@ -103,18 +103,31 @@ async function addUser(email: string) {
     `insert into "user" (id, name, email, "emailVerified", role) values ($1, 'Pat', $2, true, 'admin')`,
     [id, email],
   );
+  await database.query(
+    `insert into public.organizations (
+       id, slug, name, is_default_install, license_model, plan_tier, entitlement_status
+     ) values ('org_default', 'default', 'PACTORA', true, 'perpetual', 'perpetual', 'active')
+     on conflict (id) do nothing`,
+  );
+  await database.query(
+    `insert into public.organization_memberships (organization_id, user_id, role)
+     values ('org_default', $1, 'owner')
+     on conflict (organization_id, user_id) do nothing`,
+    [id],
+  );
 
   return id;
 }
 
 async function clearTables() {
   await database.query(`truncate public."user" cascade`);
+  await database.query("delete from public.organizations");
   await database.query("delete from public.system_audit_events");
   await database.query("delete from public.app_settings");
 }
 
 before(async () => {
-  database = await openTestDatabase();
+  database = await openTestDatabase({ legacyFixtureCompat: false });
 });
 
 beforeEach(clearTables);
@@ -226,9 +239,9 @@ test("a restore ends the sessions, codes and signing links the backup holds", as
   await database.query(
     `
       insert into envelopes (
-        id, user_id, title, status, source_pdf_key, source_pdf_filename,
+        id, organization_id, user_id, title, status, source_pdf_key, source_pdf_filename,
         source_pdf_size_bytes, page_count, source_pdf_hash, sent_at
-      ) values ($1, $2, 'Lease', 'sent', 'k.pdf', 'lease.pdf', 10, 1, $3, $4)
+      ) values ($1, 'org_default', $2, 'Lease', 'sent', 'k.pdf', 'lease.pdf', 10, 1, $3, $4)
     `,
     [envelopeId, userId, "a".repeat(64), now],
   );

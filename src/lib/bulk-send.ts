@@ -26,6 +26,11 @@ import {
   replaceDraftEnvelopeSigners,
   sendDraftEnvelope,
 } from "./envelopes.ts";
+import {
+  DEFAULT_MIGRATED_ORGANIZATION_ID,
+  getDefaultInstallOrganizationId,
+  getPrimaryOrganizationIdForUser,
+} from "./organizations.ts";
 import { describePart11SignerProblem, findSignerAccounts } from "./part11.ts";
 import {
   bulkSendRequestSchema,
@@ -37,7 +42,11 @@ import {
   createStorageService,
   type StorageService,
 } from "./services/storage.ts";
-import { readStoredSettings } from "./settings.ts";
+import {
+  isMissingSchemaError,
+  readOrganizationSettings,
+  readStoredSettings,
+} from "./settings.ts";
 import {
   createDraftFromTemplate,
   describeTemplateDropdownProblem,
@@ -99,6 +108,7 @@ export type BulkSendSender = {
 
 type BulkSendOptions = {
   database?: DbPool;
+  organizationId?: string;
   sender?: BulkSendSender;
   storageService?: StorageService;
 };
@@ -106,6 +116,7 @@ type BulkSendOptions = {
 type StoredBatch = {
   claimToken: string;
   id: string;
+  organizationId: string;
   requestFingerprint: string;
   rows: Map<number, StoredBatchRow>;
 };
@@ -121,6 +132,7 @@ type SendRowContext = {
   copyRecipients: NonNullable<BulkSendRequest["copyRecipients"]>;
   database: DbPool;
   expiresInDays: BulkSendRequest["expiresInDays"];
+  organizationId: string | undefined;
   progress: { envelopeId: string | null };
   reminderIntervalDays: BulkSendRequest["reminderIntervalDays"];
   requireEmailCode: boolean;
@@ -183,15 +195,45 @@ function withReason(row: BulkSendRowResult, reason: string): BulkSendRowResult {
   };
 }
 
+async function resolveBulkSendOrgId(
+  userId: string,
+  organizationId: string | undefined,
+  database: DbExecutor,
+): Promise<string | undefined> {
+  if (organizationId !== undefined) {
+    return organizationId;
+  }
+
+  try {
+    return (
+      (await getPrimaryOrganizationIdForUser(userId, database)) ??
+      (await getDefaultInstallOrganizationId(database)) ??
+      undefined
+    );
+  } catch (error) {
+    if (
+      isMissingSchemaError(error) ||
+      (error instanceof Error &&
+        (error.message.startsWith("Unexpected SQL") ||
+          error.message.startsWith("Unexpected query")))
+    ) {
+      return undefined;
+    }
+
+    throw error;
+  }
+}
+
 async function applyPart11Problems(
   rows: readonly BulkSendRowResult[],
   signatureMeaning: SignatureMeaning | null | undefined,
+  organizationId: string | undefined,
   database: DbExecutor,
 ): Promise<BulkSendRowResult[]> {
   const emails = rows.flatMap((row) =>
     row.status === "ok" ? row.signers.map((signer) => signer.email) : [],
   );
-  const accounts = await findSignerAccounts(emails, database);
+  const accounts = await findSignerAccounts(emails, database, organizationId);
 
   return rows.map((row) => {
     if (row.status !== "ok") {
@@ -311,6 +353,7 @@ async function loadBatchRows(
  */
 async function claimBatch(
   userId: string,
+  organizationId: string,
   templateId: string,
   batchKey: string,
   requestFingerprint: string,
@@ -322,6 +365,7 @@ async function claimBatch(
     `
       INSERT INTO bulk_send_batches (
         id,
+        organization_id,
         user_id,
         template_id,
         batch_key,
@@ -329,19 +373,20 @@ async function claimBatch(
         claim_token,
         claimed_at
       )
-      VALUES ($1, $2, $3, $4, $5, $6, extract(epoch from now())::bigint)
-      ON CONFLICT (user_id, batch_key) DO UPDATE SET
+      VALUES ($1, $2, $3, $4, $5, $6, $7, extract(epoch from now())::bigint)
+      ON CONFLICT (organization_id, user_id, batch_key) DO UPDATE SET
         claim_token = EXCLUDED.claim_token,
         claimed_at = EXCLUDED.claimed_at
       WHERE bulk_send_batches.request_fingerprint = EXCLUDED.request_fingerprint
         AND (
           bulk_send_batches.claim_token IS NULL
-          OR bulk_send_batches.claimed_at < EXCLUDED.claimed_at - $7
+          OR bulk_send_batches.claimed_at < EXCLUDED.claimed_at - $8
         )
       RETURNING id
     `,
     [
       randomUUID(),
+      organizationId,
       userId,
       templateId,
       batchKey,
@@ -357,9 +402,9 @@ async function claimBatch(
       `
         SELECT request_fingerprint AS "requestFingerprint"
         FROM bulk_send_batches
-        WHERE user_id = $1 AND batch_key = $2
+        WHERE organization_id = $1 AND user_id = $2 AND batch_key = $3
       `,
-      [userId, batchKey],
+      [organizationId, userId, batchKey],
     );
 
     if (existing && existing.requestFingerprint !== requestFingerprint) {
@@ -372,6 +417,7 @@ async function claimBatch(
   return {
     claimToken,
     id: claimed.id,
+    organizationId,
     requestFingerprint,
     rows: await loadBatchRows(claimed.id, database),
   };
@@ -386,9 +432,9 @@ async function refreshBatchClaim(
     `
       UPDATE bulk_send_batches
       SET claimed_at = extract(epoch from now())::bigint
-      WHERE id = $1 AND claim_token = $2
+      WHERE id = $1 AND organization_id = $2 AND claim_token = $3
     `,
-    [batch.id, batch.claimToken],
+    [batch.id, batch.organizationId, batch.claimToken],
   );
 
   if (refreshed.rowCount === 0) {
@@ -404,9 +450,9 @@ async function releaseBatchClaim(
     `
       UPDATE bulk_send_batches
       SET claim_token = NULL, claimed_at = NULL
-      WHERE id = $1 AND claim_token = $2
+      WHERE id = $1 AND organization_id = $2 AND claim_token = $3
     `,
-    [batch.id, batch.claimToken],
+    [batch.id, batch.organizationId, batch.claimToken],
   );
 }
 
@@ -427,7 +473,7 @@ async function saveBatchRow(
       WITH claim AS (
         UPDATE bulk_send_batches
         SET claimed_at = extract(epoch from now())::bigint
-        WHERE id = $1 AND claim_token = $6
+        WHERE id = $1 AND organization_id = $7 AND claim_token = $6
         RETURNING id
       )
       INSERT INTO bulk_send_batch_rows (
@@ -452,6 +498,7 @@ async function saveBatchRow(
       row.envelopeId,
       row.reason,
       batch.claimToken,
+      batch.organizationId,
     ],
   );
 
@@ -479,7 +526,7 @@ async function saveSkippedBatchRows(
       WITH claim AS (
         UPDATE bulk_send_batches
         SET claimed_at = extract(epoch from now())::bigint
-        WHERE id = $1 AND claim_token = $3
+        WHERE id = $1 AND organization_id = $4 AND claim_token = $3
         RETURNING id
       ),
       inserted AS (
@@ -497,7 +544,7 @@ async function saveSkippedBatchRows(
       )
       SELECT id FROM claim
     `,
-    [batch.id, rowNumbers, batch.claimToken],
+    [batch.id, rowNumbers, batch.claimToken, batch.organizationId],
   );
 
   if (saved.rowCount === 0) {
@@ -571,6 +618,7 @@ async function sendOneRow(
     copyRecipients,
     database,
     expiresInDays,
+    organizationId,
     progress,
     reminderIntervalDays,
     requireEmailCode,
@@ -593,6 +641,7 @@ async function sendOneRow(
   if (envelopeId) {
     const prepared = await getPrepareEnvelopeDataForUser(userId, envelopeId, {
       database,
+      organizationId,
     });
 
     if (!prepared) {
@@ -628,7 +677,7 @@ async function sendOneRow(
         })),
         title: row.title,
       },
-      { database, storageService },
+      { database, organizationId, storageService },
     );
 
     progress.envelopeId = draft.envelopeId;
@@ -647,6 +696,7 @@ async function sendOneRow(
       if (error instanceof BulkSendClaimLostError) {
         await deleteDraftEnvelope(userId, draft.envelopeId, {
           database,
+          organizationId,
           storageService,
         }).catch(() => undefined);
         progress.envelopeId = null;
@@ -671,6 +721,7 @@ async function sendOneRow(
 
     const prepared = await getPrepareEnvelopeDataForUser(userId, envelopeId, {
       database,
+      organizationId,
     });
 
     if (!prepared) {
@@ -698,6 +749,7 @@ async function sendOneRow(
             })),
         },
         database,
+        organizationId,
       );
     }
   }
@@ -720,6 +772,7 @@ async function sendOneRow(
       {
         database,
         expectedRecipients: { copyRecipients, signers: row.signers },
+        organizationId,
       },
     );
   } catch (error) {
@@ -750,13 +803,16 @@ export async function bulkSendFromTemplate(
   input: unknown,
   {
     database = getDb(),
+    organizationId,
     sender,
     storageService = createStorageService(),
   }: BulkSendOptions = {},
 ): Promise<BulkSendResult> {
   const parsedInput = bulkSendRequestSchema.parse(input);
+  const orgId = await resolveBulkSendOrgId(userId, organizationId, database);
   const template = await getTemplateForBulkSend(userId, templateId, database, {
     checkDropdownReadability: false,
+    organizationId: orgId,
   });
 
   if (!template) {
@@ -811,11 +867,18 @@ export async function bulkSendFromTemplate(
     parsedCsv.rows,
     copyRecipientEmails,
   );
-  const part11 = (await readStoredSettings(database))?.part11Mode ?? false;
+  const orgSettings = orgId
+    ? await readOrganizationSettings(orgId, database)
+    : null;
+  const part11 =
+    orgSettings?.part11Mode ??
+    (await readStoredSettings(database))?.part11Mode ??
+    false;
   const rows = part11
     ? await applyPart11Problems(
         validatedRows,
         parsedInput.signatureMeaning,
+        orgId,
         database,
       )
     : validatedRows;
@@ -838,9 +901,11 @@ export async function bulkSendFromTemplate(
   const requireEmailCode = parsedInput.requireEmailCode === true;
   const signatureMeaning = parsedInput.signatureMeaning ?? null;
   const fingerprint = fingerprintBulkSendRequest(template.id, parsedInput);
+  const persistedOrgId = orgId ?? DEFAULT_MIGRATED_ORGANIZATION_ID;
 
   const batch = await claimBatch(
     userId,
+    persistedOrgId,
     template.id,
     batchKey,
     fingerprint,
@@ -893,6 +958,7 @@ export async function bulkSendFromTemplate(
           copyRecipients,
           database,
           expiresInDays: parsedInput.expiresInDays,
+          organizationId: orgId,
           progress,
           reminderIntervalDays: parsedInput.reminderIntervalDays,
           requireEmailCode,

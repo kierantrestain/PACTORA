@@ -6,6 +6,11 @@ import {
   withTransaction,
 } from "./db/connection.ts";
 import {
+  getDefaultInstallOrganizationId,
+  getPrimaryOrganizationIdForUser,
+  isOrgAdminRole,
+} from "./organizations.ts";
+import {
   clearRateLimit,
   consumeRateLimit,
   peekRateLimit,
@@ -161,44 +166,82 @@ export function usesTwoFactor(user: object): boolean {
 type Actor = {
   email: string;
   ipAddress?: string | null;
+  organizationId?: string;
   userAgent?: string | null;
   userId: string;
 };
 
-async function lockActor(actor: Actor, tx: DbExecutor) {
+async function resolveSecurityOrgId(
+  userId: string,
+  organizationId: string | undefined,
+  database: DbExecutor,
+): Promise<string> {
+  const resolved =
+    organizationId ??
+    (await getPrimaryOrganizationIdForUser(userId, database)) ??
+    (await getDefaultInstallOrganizationId(database));
+
+  if (!resolved) {
+    throw new SignInSecurityError("No organisation found.", 400);
+  }
+
+  return resolved;
+}
+
+async function lockActor(
+  actor: Actor,
+  organizationId: string,
+  tx: DbExecutor,
+) {
   const row = await queryOne<{ role: string; twoFactorEnabled: boolean }>(
     tx,
-    `SELECT role, "twoFactorEnabled" AS "twoFactorEnabled" FROM "user" WHERE id = $1`,
-    [actor.userId],
+    `
+      SELECT m.role, u."twoFactorEnabled" AS "twoFactorEnabled"
+      FROM public.organization_memberships m
+      JOIN public."user" u ON u.id = m.user_id
+      WHERE m.organization_id = $1 AND m.user_id = $2
+    `,
+    [organizationId, actor.userId],
   );
 
-  if (row?.role !== "admin") {
+  if (!isOrgAdminRole(row?.role)) {
     throw new SignInSecurityError("Only an administrator can do this.", 403);
   }
 
-  return row;
+  return row!;
 }
 
 /**
- * Turns the two-step sign-in requirement on or off. The administrator who
- * turns it on must already use two-step sign-in, so the switch is never
- * flipped by someone who has not tried what everyone else will be asked to
- * do.
+ * Turns the two-step sign-in requirement on or off for the organisation. The
+ * administrator who turns it on must already use two-step sign-in, so the
+ * switch is never flipped by someone who has not tried what everyone else
+ * will be asked to do.
  */
 export async function setTwoFactorRequirement(
   actor: Actor,
   required: boolean,
   database: DbPool = getDb(),
+  organizationId?: string,
 ): Promise<void> {
-  const { readStoredSettings, saveSettings } = await import("./settings.ts");
+  const { readOrganizationSettings, saveOrganizationSettings } = await import(
+    "./settings.ts"
+  );
+  const orgId = await resolveSecurityOrgId(
+    actor.userId,
+    organizationId ?? actor.organizationId,
+    database,
+  );
 
   await withTransaction(async (tx) => {
-    const actorRow = await lockActor(actor, tx);
+    const actorRow = await lockActor(actor, orgId, tx);
 
-    // Settings are one row; holding it keeps two changes from crossing.
-    await tx.query(`SELECT id FROM app_settings WHERE id FOR UPDATE`);
+    // Hold the organisation row so two changes cannot cross.
+    await tx.query(
+      `SELECT id FROM public.organizations WHERE id = $1 FOR UPDATE`,
+      [orgId],
+    );
 
-    const current = await readStoredSettings(tx);
+    const current = await readOrganizationSettings(orgId, tx);
     const wasRequired = current?.requireTwoFactor ?? false;
 
     if (wasRequired === required) {
@@ -220,7 +263,7 @@ export async function setTwoFactorRequirement(
       );
     }
 
-    await saveSettings({ requireTwoFactor: required }, tx);
+    await saveOrganizationSettings(orgId, { requireTwoFactor: required }, tx);
     await recordSystemAuditEvent(
       {
         actorEmail: actor.email,
@@ -228,6 +271,7 @@ export async function setTwoFactorRequirement(
         event: "two_factor_requirement_changed",
         ipAddress: actor.ipAddress ?? null,
         metadata: { from: wasRequired, to: required },
+        organizationId: orgId,
         userAgent: actor.userAgent ?? null,
       },
       tx,
@@ -237,17 +281,24 @@ export async function setTwoFactorRequirement(
 
 /**
  * For someone who lost their authenticator and their backup codes: an
- * administrator turns their two-step sign-in off and signs them out
- * everywhere. They sign in with their password and set it up again (at
- * once, if the install requires it).
+ * organisation administrator turns their two-step sign-in off and signs them
+ * out everywhere. Only members of the administrator's organisation can be
+ * reset.
  */
 export async function resetTwoFactor(
   actor: Actor,
   targetUserId: string,
   database: DbPool = getDb(),
+  organizationId?: string,
 ): Promise<void> {
+  const orgId = await resolveSecurityOrgId(
+    actor.userId,
+    organizationId ?? actor.organizationId,
+    database,
+  );
+
   await withTransaction(async (tx) => {
-    await lockActor(actor, tx);
+    await lockActor(actor, orgId, tx);
 
     const target = await queryOne<{
       email: string;
@@ -256,12 +307,13 @@ export async function resetTwoFactor(
     }>(
       tx,
       `
-        SELECT email, name, "twoFactorEnabled" AS "twoFactorEnabled"
-        FROM "user"
-        WHERE id = $1
-        FOR UPDATE
+        SELECT u.email, u.name, u."twoFactorEnabled" AS "twoFactorEnabled"
+        FROM public.organization_memberships m
+        JOIN public."user" u ON u.id = m.user_id
+        WHERE m.organization_id = $1 AND m.user_id = $2
+        FOR UPDATE OF u
       `,
-      [targetUserId],
+      [orgId, targetUserId],
     );
 
     if (!target) {
@@ -296,6 +348,7 @@ export async function resetTwoFactor(
         event: "two_factor_reset",
         ipAddress: actor.ipAddress ?? null,
         metadata: { targetEmail: target.email, targetName: target.name },
+        organizationId: orgId,
         targetUserId,
         userAgent: actor.userAgent ?? null,
       },
@@ -305,8 +358,9 @@ export async function resetTwoFactor(
 }
 
 /**
- * Sets how long sessions may go unused and how long they may last. Applies
- * to sessions that are already open too, from their next request.
+ * Sets how long sessions may go unused and how long they may last for the
+ * organisation. Applies to sessions that are already open too, from their
+ * next request.
  */
 export async function setSessionLimits(
   actor: Actor,
@@ -315,14 +369,25 @@ export async function setSessionLimits(
     sessionMaxHours: number | null;
   },
   database: DbPool = getDb(),
+  organizationId?: string,
 ): Promise<void> {
-  const { readStoredSettings, saveSettings } = await import("./settings.ts");
+  const { readOrganizationSettings, saveOrganizationSettings } = await import(
+    "./settings.ts"
+  );
+  const orgId = await resolveSecurityOrgId(
+    actor.userId,
+    organizationId ?? actor.organizationId,
+    database,
+  );
 
   await withTransaction(async (tx) => {
-    await lockActor(actor, tx);
-    await tx.query(`SELECT id FROM app_settings WHERE id FOR UPDATE`);
+    await lockActor(actor, orgId, tx);
+    await tx.query(
+      `SELECT id FROM public.organizations WHERE id = $1 FOR UPDATE`,
+      [orgId],
+    );
 
-    const current = await readStoredSettings(tx);
+    const current = await readOrganizationSettings(orgId, tx);
     const changes: Record<string, { from: number | null; to: number | null }> =
       {};
 
@@ -338,7 +403,7 @@ export async function setSessionLimits(
       return;
     }
 
-    await saveSettings(limits, tx);
+    await saveOrganizationSettings(orgId, limits, tx);
     await recordSystemAuditEvent(
       {
         actorEmail: actor.email,
@@ -346,6 +411,7 @@ export async function setSessionLimits(
         event: "settings_changed",
         ipAddress: actor.ipAddress ?? null,
         metadata: { changes },
+        organizationId: orgId,
         userAgent: actor.userAgent ?? null,
       },
       tx,

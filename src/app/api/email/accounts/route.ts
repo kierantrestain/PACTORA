@@ -41,7 +41,11 @@ export async function GET(request: Request) {
   }
 
   try {
-    const visible = await listVisibleAccounts(session.user.id);
+    const visible = await listVisibleAccounts(
+      session.user.id,
+      undefined,
+      session.organizationId,
+    );
     const defaultAccount =
       visible.accounts.find((account) => account.isDefault) ?? null;
 
@@ -72,12 +76,17 @@ export async function POST(request: Request) {
   }
 
   try {
-    const account = await createAccount(
-      actorOf(session),
-      await readJson(request),
-    );
+    const actor = actorOf(session);
+    const account = await createAccount(actor, await readJson(request), {
+      organizationId: session.organizationId,
+    });
 
-    await settleConnectedAccount(actorOf(session), account.id);
+    await settleConnectedAccount(
+      actor,
+      account.id,
+      undefined,
+      session.organizationId,
+    );
 
     return NextResponse.json({ account }, { status: 201 });
   } catch (error) {

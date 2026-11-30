@@ -37,9 +37,9 @@ export function GET(request: Request) {
   return handleWebhookAdmin(
     request,
     "embed_origin_list_failure",
-    async () =>
+    async (actor) =>
       NextResponse.json(
-        { origins: await listEmbedOrigins() },
+        { origins: await listEmbedOrigins(undefined, actor.organizationId) },
         { headers: noStore },
       ),
     EMBEDDING_WORDS,

@@ -1,7 +1,7 @@
 import { notFound, redirect } from "next/navigation";
 
 import { PrepareLiveShell } from "@/components/envelopes/prepare-live-shell";
-import { getAuthSession } from "@/lib/auth/server";
+import { getTenantSession } from "@/lib/auth/tenant";
 import { getDb } from "@/lib/db/connection";
 import { getPrepareEnvelopeDataForUser } from "@/lib/envelopes";
 
@@ -17,12 +17,13 @@ export default async function PrepareEnvelopePage({
   const { id } = await params;
   let record: Awaited<ReturnType<typeof getPrepareEnvelopeDataForUser>> = null;
   let initialState: "error" | undefined;
-  const session = await getAuthSession();
+  const tenant = await getTenantSession();
 
   try {
-    record = session
-      ? await getPrepareEnvelopeDataForUser(session.user.id, id, {
+    record = tenant
+      ? await getPrepareEnvelopeDataForUser(tenant.user.id, id, {
           database: getDb(),
+          organizationId: tenant.organizationId,
         })
       : null;
   } catch {

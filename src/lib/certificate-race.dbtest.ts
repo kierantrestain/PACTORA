@@ -334,7 +334,11 @@ function withFailureAfter(
 async function certificatesStored(envelope: Envelope) {
   const stored = await Promise.all(
     (["internal", "recipient"] as const).map(async (audience) => {
-      const key = buildEnvelopeCertificateKey({ ...envelope, audience });
+      const key = buildEnvelopeCertificateKey({
+        ...envelope,
+        audience,
+        organizationId: "org_default",
+      });
 
       return (await storageService.headObject(key)).exists;
     }),
@@ -366,10 +370,12 @@ async function assertCertificatesKept(envelope: Envelope, status: string) {
   const internalKey = buildEnvelopeCertificateKey({
     ...envelope,
     audience: "internal",
+    organizationId: "org_default",
   });
   const recipientKey = buildEnvelopeCertificateKey({
     ...envelope,
     audience: "recipient",
+    organizationId: "org_default",
   });
 
   assert.equal(stored.status, status);
@@ -657,7 +663,11 @@ for (const [name, statement, end] of [
     assert.equal(recorded, true);
 
     const certificate = await storageService.getObject(
-      buildEnvelopeCertificateKey({ ...envelope, audience: "internal" }),
+      buildEnvelopeCertificateKey({
+        ...envelope,
+        audience: "internal",
+        organizationId: "org_default",
+      }),
     );
 
     assert.match(await extractPdfText(certificate.body), new RegExp(lateActor));

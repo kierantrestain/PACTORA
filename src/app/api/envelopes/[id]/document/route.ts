@@ -37,11 +37,12 @@ export async function GET(
       session.user.id,
       id,
       getDb(),
+      session.organizationId,
     );
     const document = await getDraftEnvelopeDocumentForUser(
       access?.ownerUserId ?? session.user.id,
       id,
-      { database: getDb() },
+      { database: getDb(), organizationId: session.organizationId },
     );
 
     if (access && !access.viewerIsOwner) {
@@ -59,6 +60,7 @@ export async function GET(
           ownerEmail: access.ownerEmail,
           ownerUserId: access.ownerUserId,
         },
+        organizationId: session.organizationId,
         targetUserId: access.ownerUserId,
         userAgent: request.headers.get("user-agent"),
       });

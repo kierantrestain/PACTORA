@@ -1,26 +1,48 @@
-import { NextResponse } from "next/server";
-
 import { getDb, queryOne, type DbExecutor } from "../db/connection.ts";
 import { isMissingSchemaError } from "../settings.ts";
-import { requireVerifiedSenderSession } from "./route-session.ts";
+import {
+  isOrgAdminUser,
+  isOrgOwnerUser,
+  isPlatformAdminUser,
+  requireOrgAdminSession,
+  requireOrgOwnerSession,
+  requirePlatformAdminSession,
+} from "./tenant.ts";
+
+export {
+  isOrgAdminUser,
+  isOrgOwnerUser,
+  isPlatformAdminUser,
+  requireOrgAdminSession,
+  requireOrgOwnerSession,
+  requirePlatformAdminSession,
+};
 
 /**
- * Whether this user is the install's administrator. Asked of the database
- * every time rather than read from the session, which is cached in a cookie
- * for a few minutes and could be out of date.
+ * Checks whether a user is an administrator of the given organisation (or,
+ * when no organizationId is supplied, a platform administrator / legacy admin).
+ * Always verified fresh against Postgres.
  */
 export async function isAdminUser(
   userId: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<boolean> {
+  if (organizationId) {
+    return isOrgAdminUser(userId, organizationId, database);
+  }
+
   try {
-    const row = await queryOne<{ role: string }>(
+    const row = await queryOne<{
+      is_platform_admin?: boolean;
+      role: string;
+    }>(
       database,
-      `select role from public."user" where id = $1`,
+      `select role, is_platform_admin from public."user" where id = $1`,
       [userId],
     );
 
-    return row?.role === "admin";
+    return row?.is_platform_admin === true || row?.role === "admin";
   } catch (error) {
     if (isMissingSchemaError(error)) {
       return false;
@@ -30,20 +52,5 @@ export async function isAdminUser(
   }
 }
 
-/** For API routes only an administrator may call. */
-export async function requireAdminSession(request: Request) {
-  const sessionResult = await requireVerifiedSenderSession(request);
-
-  if (sessionResult instanceof Response) {
-    return sessionResult;
-  }
-
-  if (!(await isAdminUser(sessionResult.user.id))) {
-    return NextResponse.json(
-      { error: "Only an administrator can do this." },
-      { status: 403 },
-    );
-  }
-
-  return sessionResult;
-}
+/** For API routes only an organisation owner or administrator may call. */
+export const requireAdminSession = requireOrgAdminSession;

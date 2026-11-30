@@ -24,10 +24,10 @@ import {
 // secret is in the response that creates an endpoint, and nowhere else.
 
 export function GET(request: Request) {
-  return handleWebhookAdmin(request, "webhook_list_failure", async () =>
+  return handleWebhookAdmin(request, "webhook_list_failure", async (actor) =>
     NextResponse.json(
       {
-        endpoints: await listWebhookEndpoints(),
+        endpoints: await listWebhookEndpoints(undefined, actor.organizationId),
         eventTypes: webhookEventTypes,
       },
       { headers: noStore },
@@ -72,11 +72,15 @@ export function POST(request: Request) {
         );
       }
 
-      const created = await createWebhookEndpoint(actor, {
-        description,
-        events,
-        url: body.url,
-      });
+      const created = await createWebhookEndpoint(
+        actor,
+        {
+          description,
+          events,
+          url: body.url,
+        },
+        { organizationId: actor.organizationId },
+      );
 
       return NextResponse.json(created, { headers: noStore, status: 201 });
     },

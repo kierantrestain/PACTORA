@@ -42,13 +42,17 @@ export async function POST(
   }
 
   try {
-    const link = await issueManualSigningLink({
-      actor: { email: session.user.email, id: session.user.id },
-      envelopeId: id,
-      ipAddress,
-      signerId,
-      userAgent: request.headers.get("user-agent"),
-    });
+    const link = await issueManualSigningLink(
+      {
+        actor: { email: session.user.email, id: session.user.id },
+        envelopeId: id,
+        ipAddress,
+        organizationId: session.organizationId,
+        signerId,
+        userAgent: request.headers.get("user-agent"),
+      },
+      { organizationId: session.organizationId },
+    );
 
     return NextResponse.json(link, { headers: noStore });
   } catch (error) {

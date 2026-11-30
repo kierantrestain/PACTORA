@@ -6,9 +6,11 @@ import { BrandingProvider } from "@/components/layout/branding-provider";
 import { PublicLegalFooter } from "@/components/layout/public-legal-links";
 import { PublicSessionMenu } from "@/components/layout/public-session-menu";
 import { buildBranding, type Branding } from "@/lib/branding";
-import { getBranding, resolveSettings } from "@/lib/settings";
+import { getPublicAuthBranding, resolveSettings } from "@/lib/settings";
 
 type PublicDocumentShellProps = {
+  /** Pre-resolved tenant branding, e.g. from a recipient download token. */
+  branding?: Branding;
   children: ReactNode;
   description: string;
   /** For policies. A page that is a tool, not a policy, leaves it out. */
@@ -18,7 +20,7 @@ type PublicDocumentShellProps = {
 
 async function loadBranding(): Promise<Branding> {
   try {
-    return await getBranding();
+    return await getPublicAuthBranding();
   } catch {
     // A page of text is not worth failing over a database that cannot be
     // reached. This is the install before anything was saved: still its own
@@ -33,6 +35,7 @@ async function loadBranding(): Promise<Branding> {
 // looks up what this install calls itself. Without that, such a page would
 // carry the hosted service's name and link to pages only it has.
 export async function PublicDocumentShell({
+  branding: providedBranding,
   children,
   description,
   lastUpdated,
@@ -41,7 +44,7 @@ export async function PublicDocumentShell({
   // Read when the page is requested, so one build serves any install.
   await connection();
 
-  const branding = await loadBranding();
+  const branding = providedBranding ?? (await loadBranding());
 
   return (
     <BrandingProvider branding={branding}>

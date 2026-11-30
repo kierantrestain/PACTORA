@@ -23,7 +23,10 @@ export async function DELETE(request: Request, context: TemplateRouteContext) {
   const { id } = await context.params;
 
   try {
-    await deleteTemplate(session.user.id, id, { database: getDb() });
+    await deleteTemplate(session.user.id, id, {
+      database: getDb(),
+      organizationId: session.organizationId,
+    });
 
     return NextResponse.json({ deletedTemplateId: id }, { status: 200 });
   } catch (error) {

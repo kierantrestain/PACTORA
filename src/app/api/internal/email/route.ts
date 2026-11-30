@@ -6,7 +6,7 @@ import { logRouteError } from "@/lib/security/logging";
 import { consumeRateLimit } from "@/lib/security/rate-limit";
 import { getClientIpAddress, getRequestPathname } from "@/lib/security/request";
 import { resolveEmailAddresses } from "@/lib/services/email";
-import { getSettings } from "@/lib/settings";
+import { getOrganizationSettings } from "@/lib/settings";
 
 // Tries again the email deliveries that are due (see engine.ts). Called by
 // Vercel's cron (vercel.json) and by any scheduler a self-hosted install
@@ -35,9 +35,12 @@ async function handle(request: Request) {
 
     const summary = await processDueDeliveries({
       limit: 50,
-      resolveAddresses: () => resolveEmailAddresses(),
-      resolveOrganizationName: async () =>
-        (await getSettings()).organizationName,
+      resolveAddresses: (organizationId) =>
+        resolveEmailAddresses(process.env, organizationId),
+      resolveOrganizationName: async (organizationId) =>
+        organizationId
+          ? (await getOrganizationSettings(organizationId)).organizationName
+          : null,
     });
 
     return caller === "authorized"

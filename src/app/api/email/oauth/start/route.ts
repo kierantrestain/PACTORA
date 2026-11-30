@@ -40,7 +40,11 @@ export async function POST(request: Request) {
   }
 
   try {
-    return NextResponse.json(await startOAuth(actorOf(session), parsed.data));
+    return NextResponse.json(
+      await startOAuth(actorOf(session), parsed.data, {
+        organizationId: session.organizationId,
+      }),
+    );
   } catch (error) {
     return emailErrorResponse(error, request, {
       fallback: "The connection could not be started.",

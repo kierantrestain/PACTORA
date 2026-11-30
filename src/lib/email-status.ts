@@ -11,8 +11,10 @@ import {
   resolveEmailDriver,
 } from "./services/email.ts";
 import {
+  getOrganizationSettings,
   getSettings,
   markEmailReady,
+  markOrganizationEmailReady,
   type ResolvedSettings,
 } from "./settings.ts";
 import { getEnv, readEnv, type EnvSource } from "./utils/env.ts";
@@ -107,6 +109,8 @@ type EmailStatusOptions = {
   env?: EnvSource;
   /** Called once Resend has created the domain, so the change can be audited. */
   onDomainCreated?: (domain: string) => Promise<void>;
+  /** Organisation whose settings and email-ready flag to inspect. */
+  organizationId?: string;
   /** Replaced in tests, where there is no database to write the result to. */
   recordReady?: (ready: boolean) => Promise<void>;
   settings?: ResolvedSettings;
@@ -187,8 +191,14 @@ function createDomainsClient(env: EnvSource): ResendDomainsClient | null {
 async function defaultRecordReady(
   ready: boolean,
   settings: ResolvedSettings,
+  organizationId?: string,
 ): Promise<void> {
   if (ready === (settings.emailReadyAt !== null)) {
+    return;
+  }
+
+  if (organizationId) {
+    await markOrganizationEmailReady(organizationId, ready, settings);
     return;
   }
 
@@ -384,6 +394,7 @@ async function findDomain(
 async function inspectEmail({
   domainsClient,
   env = process.env,
+  organizationId,
   recordReady,
   settings,
 }: EmailStatusOptions): Promise<Inspection> {
@@ -417,10 +428,15 @@ async function inspectEmail({
     };
   }
 
-  const resolvedSettings = settings ?? (await getSettings(env));
+  const resolvedSettings =
+    settings ??
+    (organizationId
+      ? await getOrganizationSettings(organizationId, env)
+      : await getSettings(env));
   const markReady =
     recordReady ??
-    ((ready: boolean) => defaultRecordReady(ready, resolvedSettings));
+    ((ready: boolean) =>
+      defaultRecordReady(ready, resolvedSettings, organizationId));
   const senderAddress = extractEmailAddress(
     buildEmailAddresses(resolvedSettings).senderAddress,
   );

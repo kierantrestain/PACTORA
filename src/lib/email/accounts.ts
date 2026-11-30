@@ -10,6 +10,11 @@ import {
   type DbExecutor,
   type DbPool,
 } from "../db/connection.ts";
+import {
+  getDefaultInstallOrganizationId,
+  getPrimaryOrganizationIdForUser,
+  isOrgAdminRole,
+} from "../organizations.ts";
 import { emailSchema } from "../schemas/common.ts";
 import { type EnvSource } from "../utils/env.ts";
 import { openJson, sealJson } from "./crypto.ts";
@@ -58,6 +63,7 @@ export type EmailAccountRecord = {
   lastErrorAt: number | null;
   lastSuccessAt: number | null;
   oauthScope: string | null;
+  organizationId: string;
   ownerUserId: string | null;
   presetId: ProviderPresetId;
   provider: AccountProvider;
@@ -94,6 +100,7 @@ export type EmailAccountView = {
   lastError: string | null;
   lastErrorAt: number | null;
   lastSuccessAt: number | null;
+  organizationId: string;
   ownedByMe: boolean;
   presetId: ProviderPresetId;
   provider: AccountProvider;
@@ -136,6 +143,7 @@ export class EmailAccountError extends Error {
 
 export const ACCOUNT_COLUMNS = `
   a.id,
+  a.organization_id AS "organizationId",
   a.scope,
   a.owner_user_id AS "ownerUserId",
   a.provider,
@@ -164,7 +172,7 @@ export const ACCOUNT_COLUMNS = `
 /**
  * The accounts a person may send through: their own, and organisation
  * accounts shared with everyone or with a team they are on. $1 is the
- * person's id. Nothing else is ever a candidate.
+ * person's id. Callers always combine this with `a.organization_id = $org`.
  */
 export const USABLE_BY_USER = `
   (
@@ -178,14 +186,46 @@ export const USABLE_BY_USER = `
           AND EXISTS (
             SELECT 1
             FROM email_account_teams t
-            JOIN team_members m ON m.team_id = t.team_id
-            WHERE t.account_id = a.id AND m.user_id = $1
+            JOIN team_members m
+              ON m.team_id = t.team_id
+             AND m.organization_id = t.organization_id
+            WHERE t.account_id = a.id
+              AND t.organization_id = a.organization_id
+              AND m.user_id = $1
           )
         )
       )
     )
   )
 `;
+
+export async function resolveEmailOrganizationId(
+  userId: string | null | undefined,
+  organizationId: string | undefined,
+  database: DbExecutor = getDb(),
+): Promise<string> {
+  if (organizationId) {
+    return organizationId;
+  }
+
+  if (userId) {
+    const primary = await getPrimaryOrganizationIdForUser(userId, database);
+
+    if (primary) {
+      return primary;
+    }
+  }
+
+  const fallback = await getDefaultInstallOrganizationId(database);
+
+  if (!fallback) {
+    throw new EmailAccountError("No organisation found.", 400, {
+      code: "no_organization",
+    });
+  }
+
+  return fallback;
+}
 
 function now(): number {
   return Math.floor(Date.now() / 1000);
@@ -216,20 +256,41 @@ export function openCredentials(
 export async function isAdministrator(
   userId: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<boolean> {
-  const row = await queryOne<{ role: string | null }>(
+  const orgId =
+    organizationId ??
+    (await getPrimaryOrganizationIdForUser(userId, database)) ??
+    (await getDefaultInstallOrganizationId(database));
+
+  if (!orgId) {
+    return false;
+  }
+
+  const row = await queryOne<{ role: string }>(
     database,
-    `SELECT role FROM public."user" WHERE id = $1`,
-    [userId],
+    `SELECT role
+     FROM public.organization_memberships
+     WHERE organization_id = $1 AND user_id = $2`,
+    [orgId, userId],
   );
 
-  return row?.role === "admin";
+  return isOrgAdminRole(row?.role);
 }
 
 export async function loadAccount(
   accountId: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<EmailAccountRecord | null> {
+  if (organizationId !== undefined) {
+    return queryOne<EmailAccountRecord>(
+      database,
+      `SELECT ${ACCOUNT_COLUMNS} FROM email_accounts a WHERE a.id = $1 AND a.organization_id = $2`,
+      [accountId, organizationId],
+    );
+  }
+
   return queryOne<EmailAccountRecord>(
     database,
     `SELECT ${ACCOUNT_COLUMNS} FROM email_accounts a WHERE a.id = $1`,
@@ -237,16 +298,30 @@ export async function loadAccount(
   );
 }
 
-/** The account, when this person may send through it. */
+/** The account, when this person may send through it in this organisation. */
 export async function loadUsableAccount(
   userId: string,
   accountId: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<EmailAccountRecord | null> {
+  const orgId =
+    organizationId ??
+    (await getPrimaryOrganizationIdForUser(userId, database)) ??
+    (await getDefaultInstallOrganizationId(database));
+
+  if (!orgId) {
+    return null;
+  }
+
   return queryOne<EmailAccountRecord>(
     database,
-    `SELECT ${ACCOUNT_COLUMNS} FROM email_accounts a WHERE a.id = $2 AND ${USABLE_BY_USER}`,
-    [userId, accountId],
+    `SELECT ${ACCOUNT_COLUMNS}
+     FROM email_accounts a
+     WHERE a.id = $2
+       AND a.organization_id = $3
+       AND ${USABLE_BY_USER}`,
+    [userId, accountId, orgId],
   );
 }
 
@@ -254,19 +329,25 @@ export async function canUseAccount(
   userId: string,
   accountId: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<boolean> {
-  return (await loadUsableAccount(userId, accountId, database)) !== null;
+  return (await loadUsableAccount(userId, accountId, database, organizationId)) !== null;
 }
 
-/** Personal accounts: their owner. Organisation accounts: administrators. */
+/** Personal accounts: their owner. Organisation accounts: org administrators. */
 export async function canManageAccount(
   userId: string,
-  account: Pick<EmailAccountRecord, "ownerUserId" | "scope">,
+  account: Pick<EmailAccountRecord, "organizationId" | "ownerUserId" | "scope">,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<boolean> {
+  if (organizationId !== undefined && account.organizationId !== organizationId) {
+    return false;
+  }
+
   return account.scope === "personal"
     ? account.ownerUserId === userId
-    : isAdministrator(userId, database);
+    : isAdministrator(userId, database, account.organizationId);
 }
 
 /**
@@ -278,10 +359,16 @@ async function loadManagedAccount(
   userId: string,
   accountId: string,
   database: DbExecutor,
+  organizationId?: string,
 ): Promise<EmailAccountRecord> {
-  const account = await loadAccount(accountId, database);
+  const orgId =
+    organizationId ??
+    (await getPrimaryOrganizationIdForUser(userId, database)) ??
+    (await getDefaultInstallOrganizationId(database)) ??
+    undefined;
+  const account = await loadAccount(accountId, database, orgId);
 
-  if (!account || !(await canManageAccount(userId, account, database))) {
+  if (!account || !(await canManageAccount(userId, account, database, orgId))) {
     if (account?.scope === "organization") {
       throw new EmailAccountError(
         "Only an administrator can change organisation email accounts.",
@@ -298,20 +385,33 @@ async function loadManagedAccount(
 async function listTeamIds(
   accountIds: readonly string[],
   database: DbExecutor,
+  organizationId?: string,
 ): Promise<Map<string, string[]>> {
   const rows =
     accountIds.length === 0
       ? []
-      : await queryMany<{ accountId: string; teamId: string }>(
-          database,
-          `
-            SELECT account_id AS "accountId", team_id AS "teamId"
-            FROM email_account_teams
-            WHERE account_id = ANY($1::text[])
-            ORDER BY team_id
-          `,
-          [accountIds],
-        );
+      : organizationId !== undefined
+        ? await queryMany<{ accountId: string; teamId: string }>(
+            database,
+            `
+              SELECT account_id AS "accountId", team_id AS "teamId"
+              FROM email_account_teams
+              WHERE account_id = ANY($1::text[])
+                AND organization_id = $2
+              ORDER BY team_id
+            `,
+            [accountIds, organizationId],
+          )
+        : await queryMany<{ accountId: string; teamId: string }>(
+            database,
+            `
+              SELECT account_id AS "accountId", team_id AS "teamId"
+              FROM email_account_teams
+              WHERE account_id = ANY($1::text[])
+              ORDER BY team_id
+            `,
+            [accountIds],
+          );
   const byAccount = new Map<string, string[]>();
 
   for (const row of rows) {
@@ -338,6 +438,7 @@ export function toAccountView(
     lastError: account.lastError,
     lastErrorAt: account.lastErrorAt,
     lastSuccessAt: account.lastSuccessAt,
+    organizationId: account.organizationId,
     ownedByMe: account.scope === "personal" && account.ownerUserId === userId,
     presetId: account.presetId,
     provider: account.provider,
@@ -364,30 +465,38 @@ export function toAccountView(
 /**
  * What a person sees in Settings > Email & Integrations: their own
  * accounts, and the organisation's (all of them for an administrator, the
- * ones shared with them otherwise).
+ * ones shared with them otherwise), strictly within the active organisation.
  */
 export async function listVisibleAccounts(
   userId: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<{
   accounts: EmailAccountView[];
   canManageOrganization: boolean;
   preferredAccountId: string | null;
 }> {
-  const admin = await isAdministrator(userId, database);
+  const orgId = await resolveEmailOrganizationId(
+    userId,
+    organizationId,
+    database,
+  );
+  const admin = await isAdministrator(userId, database, orgId);
   const rows = await queryMany<EmailAccountRecord>(
     database,
     `
       SELECT ${ACCOUNT_COLUMNS}
       FROM email_accounts a
-      WHERE ${admin ? `(a.scope = 'organization' OR (a.scope = 'personal' AND a.owner_user_id = $1))` : USABLE_BY_USER}
+      WHERE a.organization_id = $2
+        AND (${admin ? `(a.scope = 'organization' OR (a.scope = 'personal' AND a.owner_user_id = $1))` : USABLE_BY_USER})
       ORDER BY a.scope, a.is_default DESC, lower(a.email_address), a.id
     `,
-    [userId],
+    [userId, orgId],
   );
   const teamIds = await listTeamIds(
     rows.map((row) => row.id),
     database,
+    orgId,
   );
 
   return {
@@ -395,24 +504,38 @@ export async function listVisibleAccounts(
       toAccountView(row, userId, teamIds.get(row.id) ?? []),
     ),
     canManageOrganization: admin,
-    preferredAccountId: await getPreferredAccountId(userId, database),
+    preferredAccountId: await getPreferredAccountId(userId, database, orgId),
   };
 }
 
-/** The account a person prefers, while they may still use it. */
+/** The account a person prefers in this organisation, while they may still use it. */
 export async function getPreferredAccountId(
   userId: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<string | null> {
+  const orgId =
+    organizationId ??
+    (await getPrimaryOrganizationIdForUser(userId, database)) ??
+    (await getDefaultInstallOrganizationId(database));
+
+  if (!orgId) {
+    return null;
+  }
+
   const row = await queryOne<{ accountId: string }>(
     database,
     `
       SELECT p.account_id AS "accountId"
       FROM email_account_preferences p
-      JOIN email_accounts a ON a.id = p.account_id
-      WHERE p.user_id = $1 AND ${USABLE_BY_USER}
+      JOIN email_accounts a
+        ON a.id = p.account_id
+       AND a.organization_id = p.organization_id
+      WHERE p.user_id = $1
+        AND p.organization_id = $2
+        AND ${USABLE_BY_USER}
     `,
-    [userId],
+    [userId, orgId],
   );
 
   return row?.accountId ?? null;
@@ -422,16 +545,23 @@ export async function setPreferredAccount(
   userId: string,
   accountId: string | null,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<void> {
+  const orgId = await resolveEmailOrganizationId(
+    userId,
+    organizationId,
+    database,
+  );
+
   if (accountId === null) {
     await database.query(
-      `DELETE FROM email_account_preferences WHERE user_id = $1`,
-      [userId],
+      `DELETE FROM email_account_preferences WHERE organization_id = $1 AND user_id = $2`,
+      [orgId, userId],
     );
     return;
   }
 
-  if (!(await canUseAccount(userId, accountId, database))) {
+  if (!(await canUseAccount(userId, accountId, database, orgId))) {
     throw new EmailAccountError(
       "You can only choose an account you connected or one shared with you.",
       404,
@@ -440,12 +570,12 @@ export async function setPreferredAccount(
 
   await database.query(
     `
-      INSERT INTO email_account_preferences (user_id, account_id, updated_at)
-      VALUES ($1, $2, $3)
-      ON CONFLICT (user_id) DO UPDATE
+      INSERT INTO email_account_preferences (organization_id, user_id, account_id, updated_at)
+      VALUES ($1, $2, $3, $4)
+      ON CONFLICT (organization_id, user_id) DO UPDATE
       SET account_id = EXCLUDED.account_id, updated_at = EXCLUDED.updated_at
     `,
-    [userId, accountId, now()],
+    [orgId, userId, accountId, now()],
   );
 }
 
@@ -525,6 +655,7 @@ function parse<T extends z.ZodType>(schema: T, input: unknown): z.output<T> {
 export type AccountOptions = {
   database?: DbPool;
   env?: EnvSource;
+  organizationId?: string;
   /** Passed to the SMTP check, so a test can trust its own server. */
   smtp?: SmtpTransportOptions;
   /** Replaced in tests that must not reach Resend. */
@@ -548,6 +679,7 @@ function verificationFailed(error: unknown, field: string): EmailAccountError {
 
 async function assertTeamsExist(
   teamIds: readonly string[],
+  organizationId: string,
   database: DbExecutor,
 ): Promise<void> {
   if (teamIds.length === 0) {
@@ -558,8 +690,8 @@ async function assertTeamsExist(
 
   const found = await queryMany<{ id: string }>(
     database,
-    `SELECT id FROM teams WHERE id = ANY($1::text[])`,
-    [teamIds],
+    `SELECT id FROM teams WHERE organization_id = $1 AND id = ANY($2::text[])`,
+    [organizationId, teamIds],
   );
 
   if (found.length !== new Set(teamIds).size) {
@@ -571,18 +703,19 @@ async function assertTeamsExist(
 
 async function replaceTeams(
   accountId: string,
+  organizationId: string,
   teamIds: readonly string[],
   database: DbExecutor,
 ): Promise<void> {
   await database.query(
-    `DELETE FROM email_account_teams WHERE account_id = $1`,
-    [accountId],
+    `DELETE FROM email_account_teams WHERE organization_id = $1 AND account_id = $2`,
+    [organizationId, accountId],
   );
 
   for (const teamId of new Set(teamIds)) {
     await database.query(
-      `INSERT INTO email_account_teams (account_id, team_id) VALUES ($1, $2)`,
-      [accountId, teamId],
+      `INSERT INTO email_account_teams (organization_id, account_id, team_id) VALUES ($1, $2, $3)`,
+      [organizationId, accountId, teamId],
     );
   }
 }
@@ -645,7 +778,12 @@ function isUniqueViolation(error: unknown): boolean {
   return (error as { code?: unknown } | null)?.code === "23505";
 }
 
-export type AccountActor = { email: string; name: string; userId: string };
+export type AccountActor = {
+  email: string;
+  name: string;
+  organizationId?: string;
+  userId: string;
+};
 
 /**
  * Connects an SMTP or Resend account. The credentials are tried first, for
@@ -657,12 +795,18 @@ export async function createAccount(
   {
     database = getDb(),
     env = process.env,
+    organizationId,
     smtp,
     verifyResendKey = (apiKey) => verifyResendApiKey(apiKey),
   }: AccountOptions = {},
 ): Promise<EmailAccountView> {
   const input = parse(createAccountSchema, rawInput);
   const preset = getPreset(input.presetId);
+  const orgId = await resolveEmailOrganizationId(
+    actor.userId,
+    organizationId ?? actor.organizationId,
+    database,
+  );
 
   if (preset.method === "oauth") {
     throw new EmailAccountError(
@@ -675,7 +819,7 @@ export async function createAccount(
     );
   }
 
-  const admin = await isAdministrator(actor.userId, database);
+  const admin = await isAdministrator(actor.userId, database, orgId);
 
   if (input.scope === "organization" && !admin) {
     throw new EmailAccountError(
@@ -699,7 +843,7 @@ export async function createAccount(
     input.scope === "organization" ? (input.sharedWith ?? "nobody") : "nobody";
 
   if (sharedWith === "teams") {
-    await assertTeamsExist(input.teamIds ?? [], database);
+    await assertTeamsExist(input.teamIds ?? [], orgId, database);
   }
 
   const id = randomUUID();
@@ -745,27 +889,28 @@ export async function createAccount(
     await withTransaction(async (tx) => {
       if (input.isDefault) {
         await tx.query(
-          `UPDATE email_accounts SET is_default = false, updated_at = $1 WHERE is_default`,
-          [timestamp],
+          `UPDATE email_accounts SET is_default = false, updated_at = $1 WHERE organization_id = $2 AND is_default`,
+          [timestamp, orgId],
         );
       }
 
       await tx.query(
         `
           INSERT INTO email_accounts (
-            id, scope, owner_user_id, created_by_user_id, provider, preset_id,
+            id, organization_id, scope, owner_user_id, created_by_user_id, provider, preset_id,
             email_address, display_name, reply_to, status,
             encrypted_credentials, smtp_host, smtp_port, smtp_security,
             smtp_username, daily_limit, is_default, shared_with,
             last_success_at, created_at, updated_at
           )
           VALUES (
-            $1, $2, $3, $4, $5, $6, $7, $8, $9, 'connected', $10, $11, $12,
-            $13, $14, $15, $16, $17, $18, $18, $18
+            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'connected', $11, $12, $13,
+            $14, $15, $16, $17, $18, $19, $19, $19
           )
         `,
         [
           id,
+          orgId,
           input.scope,
           input.scope === "personal" ? actor.userId : null,
           actor.userId,
@@ -787,7 +932,7 @@ export async function createAccount(
       );
 
       if (sharedWith === "teams") {
-        await replaceTeams(id, input.teamIds ?? [], tx);
+        await replaceTeams(id, orgId, input.teamIds ?? [], tx);
       }
     }, database);
   } catch (error) {
@@ -805,7 +950,7 @@ export async function createAccount(
     throw error;
   }
 
-  const created = (await loadAccount(id, database))!;
+  const created = (await loadAccount(id, database, orgId))!;
 
   return toAccountView(
     created,
@@ -818,10 +963,20 @@ export async function updateAccount(
   actor: AccountActor,
   accountId: string,
   rawInput: unknown,
-  { database = getDb(), env = process.env, smtp }: AccountOptions = {},
+  {
+    database = getDb(),
+    env = process.env,
+    organizationId,
+    smtp,
+  }: AccountOptions = {},
 ): Promise<EmailAccountView> {
   const input = parse(updateAccountSchema, rawInput);
-  const account = await loadManagedAccount(actor.userId, accountId, database);
+  const account = await loadManagedAccount(
+    actor.userId,
+    accountId,
+    database,
+    organizationId ?? actor.organizationId,
+  );
   const timestamp = now();
 
   if (
@@ -845,8 +1000,11 @@ export async function updateAccount(
   ) {
     await assertTeamsExist(
       input.teamIds ??
-        (await listTeamIds([account.id], database)).get(account.id) ??
+        (
+          await listTeamIds([account.id], database, account.organizationId)
+        ).get(account.id) ??
         [],
+      account.organizationId,
       database,
     );
   }
@@ -888,8 +1046,8 @@ export async function updateAccount(
   await withTransaction(async (tx) => {
     if (input.isDefault === true) {
       await tx.query(
-        `UPDATE email_accounts SET is_default = false, updated_at = $1 WHERE is_default AND id <> $2`,
-        [timestamp, account.id],
+        `UPDATE email_accounts SET is_default = false, updated_at = $1 WHERE organization_id = $2 AND is_default AND id <> $3`,
+        [timestamp, account.organizationId, account.id],
       );
     }
 
@@ -905,7 +1063,7 @@ export async function updateAccount(
             daily_limit = $8,
             last_error = CASE WHEN $7 = 'connected' AND status <> 'connected' THEN NULL ELSE last_error END,
             updated_at = $9
-        WHERE id = $1
+        WHERE id = $1 AND organization_id = $10
       `,
       [
         account.id,
@@ -919,15 +1077,17 @@ export async function updateAccount(
         status,
         input.dailyLimit === undefined ? account.dailyLimit : input.dailyLimit,
         timestamp,
+        account.organizationId,
       ],
     );
 
     if (sharedWith !== "teams") {
-      await tx.query(`DELETE FROM email_account_teams WHERE account_id = $1`, [
-        account.id,
-      ]);
+      await tx.query(
+        `DELETE FROM email_account_teams WHERE organization_id = $1 AND account_id = $2`,
+        [account.organizationId, account.id],
+      );
     } else if (input.teamIds) {
-      await replaceTeams(account.id, input.teamIds, tx);
+      await replaceTeams(account.id, account.organizationId, input.teamIds, tx);
     }
 
     // Shared more narrowly: whoever can no longer use it stops preferring it.
@@ -935,15 +1095,26 @@ export async function updateAccount(
       `
         DELETE FROM email_account_preferences p
         USING email_accounts a
-        WHERE p.account_id = $1 AND a.id = p.account_id
+        WHERE p.organization_id = $2
+          AND p.account_id = $1
+          AND a.id = p.account_id
+          AND a.organization_id = p.organization_id
           AND NOT ${USABLE_BY_USER.replaceAll("$1", "p.user_id")}
       `,
-      [account.id],
+      [account.id, account.organizationId],
     );
   }, database);
 
-  const updated = (await loadAccount(account.id, database))!;
-  const teamIds = await listTeamIds([account.id], database);
+  const updated = (await loadAccount(
+    account.id,
+    database,
+    account.organizationId,
+  ))!;
+  const teamIds = await listTeamIds(
+    [account.id],
+    database,
+    account.organizationId,
+  );
 
   return toAccountView(updated, actor.userId, teamIds.get(account.id) ?? []);
 }
@@ -953,12 +1124,19 @@ export async function deleteAccountRow(
   actor: AccountActor,
   accountId: string,
   database: DbPool = getDb(),
+  organizationId?: string,
 ): Promise<EmailAccountRecord> {
-  const account = await loadManagedAccount(actor.userId, accountId, database);
+  const account = await loadManagedAccount(
+    actor.userId,
+    accountId,
+    database,
+    organizationId ?? actor.organizationId,
+  );
 
-  await database.query(`DELETE FROM email_accounts WHERE id = $1`, [
-    account.id,
-  ]);
+  await database.query(
+    `DELETE FROM email_accounts WHERE id = $1 AND organization_id = $2`,
+    [account.id, account.organizationId],
+  );
 
   return account;
 }
@@ -968,8 +1146,9 @@ export async function requireManagedAccount(
   userId: string,
   accountId: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<EmailAccountRecord> {
-  return loadManagedAccount(userId, accountId, database);
+  return loadManagedAccount(userId, accountId, database, organizationId);
 }
 
 /** Notes how the account's last send went, for Settings. */
@@ -1027,21 +1206,52 @@ export async function saveAccountCredentials(
   );
 }
 
-/** The workspace's default organisation account, if there is one. */
+/** The organisation's default mailbox, if there is one. */
 export async function loadDefaultAccount(
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<EmailAccountRecord | null> {
+  const orgId =
+    organizationId ?? (await getDefaultInstallOrganizationId(database));
+
+  if (!orgId) {
+    return null;
+  }
+
   return queryOne<EmailAccountRecord>(
     database,
-    `SELECT ${ACCOUNT_COLUMNS} FROM email_accounts a WHERE a.is_default AND a.scope = 'organization'`,
+    `SELECT ${ACCOUNT_COLUMNS}
+     FROM email_accounts a
+     WHERE a.organization_id = $1 AND a.is_default AND a.scope = 'organization'`,
+    [orgId],
   );
 }
 
-/** Whether any mailbox is connected and working, for the setup notice. */
+/** Whether any mailbox is connected and working (scoped by organisation when given). */
 export async function hasConnectedMailbox(
-  database: DbExecutor = getDb(),
+  databaseOrOrganizationId: DbExecutor | string = getDb(),
+  organizationId?: string,
 ): Promise<boolean> {
+  const database =
+    typeof databaseOrOrganizationId === "string"
+      ? getDb()
+      : databaseOrOrganizationId;
+  const orgId =
+    typeof databaseOrOrganizationId === "string"
+      ? databaseOrOrganizationId
+      : organizationId;
+
   try {
+    if (orgId !== undefined) {
+      return (
+        (await queryOne<{ found: number }>(
+          database,
+          `SELECT 1 AS found FROM email_accounts WHERE organization_id = $1 AND status <> 'needs_reconnect' LIMIT 1`,
+          [orgId],
+        )) !== null
+      );
+    }
+
     return (
       (await queryOne<{ found: number }>(
         database,

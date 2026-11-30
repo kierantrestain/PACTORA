@@ -2,10 +2,11 @@
 
 import { useEffect, useRef, useState } from "react";
 
+import type { OrganizationRole } from "@/lib/organizations";
 import type { PeopleList, Person, PersonRole } from "@/lib/people";
 
-// Who has an account on this install, and which of them are administrators.
-// Administrators only.
+// Who has an account in this organisation, and their organisation-scoped roles
+// (owner, admin, member). Administrators and owners only.
 //
 // The list that arrives stops at five hundred accounts, so finding a person
 // is the server's job: what is typed is sent along, and the list on screen
@@ -18,23 +19,63 @@ const SEARCH_DELAY_MS = 250;
 const SEARCH_FROM_TOTAL = 9;
 
 type PeopleResponse =
-  (Partial<PeopleList> & { error?: string; you?: string }) | null;
+  (Partial<PeopleList> & {
+    actorRole?: OrganizationRole;
+    error?: string;
+    you?: string;
+  }) | null;
+
+function normalizeRole(role: PersonRole | string): OrganizationRole {
+  if (role === "owner" || role === "admin" || role === "member") {
+    return role;
+  }
+
+  return "member";
+}
+
+function roleLabel(role: OrganizationRole): string {
+  if (role === "owner") {
+    return "Owner";
+  }
+
+  if (role === "admin") {
+    return "Administrator";
+  }
+
+  return "Member";
+}
 
 function readPeopleList(payload: PeopleResponse): PeopleList | null {
   if (!payload || !Array.isArray(payload.people)) {
     return null;
   }
 
+  const normalizedPeople = payload.people.map((person) => ({
+    ...person,
+    role: normalizeRole(person.role),
+  }));
+
   return {
     administratorCount:
       payload.administratorCount ??
-      payload.people.filter((person) => person.role === "admin").length,
-    people: payload.people,
-    total: payload.total ?? payload.people.length,
+      normalizedPeople.filter(
+        (person) => person.role === "owner" || person.role === "admin",
+      ).length,
+    ownerCount:
+      payload.ownerCount ??
+      normalizedPeople.filter((person) => person.role === "owner").length,
+    people: normalizedPeople,
+    total: payload.total ?? normalizedPeople.length,
   };
 }
 
-export function PeoplePanel({ part11Mode = false }: { part11Mode?: boolean }) {
+export function PeoplePanel({
+  isOrgOwner = false,
+  part11Mode = false,
+}: {
+  isOrgOwner?: boolean;
+  part11Mode?: boolean;
+}) {
   function showsPart11(person: Person) {
     return (
       part11Mode ||
@@ -46,6 +87,7 @@ export function PeoplePanel({ part11Mode = false }: { part11Mode?: boolean }) {
 
   const [list, setList] = useState<PeopleList | null>(null);
   const [you, setYou] = useState<string | null>(null);
+  const [actorRole, setActorRole] = useState<OrganizationRole | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
@@ -92,6 +134,7 @@ export function PeoplePanel({ part11Mode = false }: { part11Mode?: boolean }) {
 
         setList(loaded);
         setYou(payload?.you ?? null);
+        setActorRole(payload?.actorRole ?? null);
         setError(null);
       })
       .catch((loadError: unknown) => {
@@ -107,8 +150,8 @@ export function PeoplePanel({ part11Mode = false }: { part11Mode?: boolean }) {
     return () => controller.abort();
   }, [search, reloads]);
 
-  async function changeRole(person: Person, role: PersonRole) {
-    if (pendingId) {
+  async function changeRole(person: Person, role: OrganizationRole) {
+    if (pendingId || person.role === role) {
       return;
     }
 
@@ -134,8 +177,8 @@ export function PeoplePanel({ part11Mode = false }: { part11Mode?: boolean }) {
         return;
       }
 
-      // Having given up the role, this page is no longer theirs to see.
-      if (person.id === you && role === "user") {
+      // Having given up admin privileges, this page is no longer theirs to see.
+      if (person.id === you && role === "member") {
         window.location.reload();
         return;
       }
@@ -245,6 +288,8 @@ export function PeoplePanel({ part11Mode = false }: { part11Mode?: boolean }) {
 
   const people = list?.people ?? null;
   const administratorCount = list?.administratorCount ?? 0;
+  const ownerCount = list?.ownerCount ?? 0;
+  const canManageOwners = actorRole ? actorRole === "owner" : isOrgOwner;
   const searching = filter.trim().length > 0 || search.length > 0;
   const canSearch =
     list !== null && (searching || list.total >= SEARCH_FROM_TOTAL);
@@ -256,12 +301,11 @@ export function PeoplePanel({ part11Mode = false }: { part11Mode?: boolean }) {
           People
         </h2>
         <p className="max-w-2xl text-sm leading-6 text-(--secondary)">
-          Everyone with an account here. Administrators can change these
-          settings, answer signer data requests and receive the finished
-          documents of accounts that are closed. When someone stops being an
-          administrator, the documents they received that way move to an
-          administrator who stays. Keep at least two, so that one person leaving
-          does not lock everyone out.
+          Everyone who belongs to this organisation. Owners and administrators
+          can manage workspace settings, answer signer data requests and receive
+          the finished documents of accounts that are closed. Only owners can
+          assign or change the owner role, and every organisation must keep at
+          least one owner.
         </p>
       </div>
 
@@ -293,9 +337,32 @@ export function PeoplePanel({ part11Mode = false }: { part11Mode?: boolean }) {
       {people ? (
         <ul aria-label="People" className="space-y-3">
           {people.map((person) => {
-            const isAdmin = person.role === "admin";
+            const personRole = normalizeRole(person.role);
+            const isOwner = personRole === "owner";
+            const isAdmin = personRole === "admin";
+            const isElevated = isOwner || isAdmin;
             const isYou = person.id === you;
-            const isLastAdmin = isAdmin && administratorCount === 1;
+            const isLastOwner = isOwner && ownerCount <= 1;
+            const isLastAdmin = isElevated && administratorCount <= 1;
+            const lockedByOwnerPermission = isOwner && !canManageOwners;
+            const cannotPromote = !person.emailVerified || person.closing;
+            const selectDisabled =
+              pendingId !== null ||
+              lockedByOwnerPermission ||
+              isLastOwner ||
+              (isLastAdmin && !canManageOwners) ||
+              (!isElevated && cannotPromote);
+            const selectTitle = lockedByOwnerPermission
+              ? "Only an organisation owner can change an owner's role."
+              : isLastOwner
+                ? "There has to be at least one owner for this organisation."
+                : isLastAdmin
+                  ? "There has to be at least one administrator."
+                  : !isElevated && !person.emailVerified
+                    ? "Email must be confirmed before granting administrator access."
+                    : !isElevated && person.closing
+                      ? "Closing accounts cannot be granted administrator access."
+                      : undefined;
 
             return (
               <li
@@ -311,9 +378,9 @@ export function PeoplePanel({ part11Mode = false }: { part11Mode?: boolean }) {
                   </p>
                   <div className="flex flex-wrap gap-1.5">
                     <span
-                      className={`pill ${isAdmin ? "pill-accent" : "pill-neutral"}`}
+                      className={`pill ${isElevated ? "pill-accent" : "pill-neutral"}`}
                     >
-                      {isAdmin ? "Administrator" : "Member"}
+                      {roleLabel(personRole)}
                     </span>
                     {isYou ? (
                       <span className="pill pill-neutral">You</span>
@@ -475,40 +542,50 @@ export function PeoplePanel({ part11Mode = false }: { part11Mode?: boolean }) {
                   ) : null}
                 </div>
 
-                {isAdmin ? (
-                  <button
-                    aria-label={`Remove ${person.name} as administrator`}
-                    className="btn-quiet btn-quiet-danger shrink-0"
-                    disabled={pendingId !== null || isLastAdmin}
-                    onClick={() => void changeRole(person, "user")}
-                    title={
-                      isLastAdmin
-                        ? "There has to be at least one administrator."
-                        : undefined
+                <div className="shrink-0">
+                  <label className="sr-only" htmlFor={`role-${person.id}`}>
+                    Role for {person.name}
+                  </label>
+                  <select
+                    aria-label={`Role for ${person.name}`}
+                    className="field-input min-w-36"
+                    disabled={selectDisabled}
+                    id={`role-${person.id}`}
+                    onChange={(event) =>
+                      void changeRole(
+                        person,
+                        event.target.value as OrganizationRole,
+                      )
                     }
-                    type="button"
+                    title={selectTitle}
+                    value={personRole}
                   >
-                    {pendingId === person.id
-                      ? "Saving..."
-                      : "Remove as administrator"}
-                  </button>
-                ) : (
-                  <button
-                    aria-label={`Make ${person.name} an administrator`}
-                    className="btn-quiet shrink-0"
-                    disabled={
-                      pendingId !== null ||
-                      !person.emailVerified ||
-                      person.closing
-                    }
-                    onClick={() => void changeRole(person, "admin")}
-                    type="button"
-                  >
-                    {pendingId === person.id
-                      ? "Saving..."
-                      : "Make administrator"}
-                  </button>
-                )}
+                    <option
+                      disabled={isLastAdmin || isLastOwner}
+                      value="member"
+                    >
+                      Member
+                    </option>
+                    <option
+                      disabled={
+                        isLastOwner || (!isElevated && cannotPromote)
+                      }
+                      value="admin"
+                    >
+                      Administrator
+                    </option>
+                    {canManageOwners || isOwner ? (
+                      <option
+                        disabled={
+                          !canManageOwners || (!isElevated && cannotPromote)
+                        }
+                        value="owner"
+                      >
+                        Owner
+                      </option>
+                    ) : null}
+                  </select>
+                </div>
               </li>
             );
           })}

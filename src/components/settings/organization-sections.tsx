@@ -31,12 +31,55 @@ import {
   tidyDisclosureText,
 } from "@/lib/consent-disclosure-notice";
 import type { OrganizationSettingsView } from "@/lib/organization-settings";
+import type {
+  EntitlementStatus,
+  LicenseModel,
+  PlanTier,
+} from "@/lib/organizations";
 import type { SignupMode } from "@/lib/signup-policy";
 
 // The workspace-wide settings, one section at a time. Each form saves the
 // whole set (see organization-form.tsx) but shows only its own fields.
 
 type SectionProps = { initialSettings: OrganizationSettingsView };
+
+export type WorkspaceOrganizationMeta = {
+  entitlementStatus: EntitlementStatus;
+  envelopeLimitMonthly: number | null;
+  id: string;
+  licenseModel: LicenseModel;
+  planTier: PlanTier;
+  seatLimit: number | null;
+  slug: string;
+};
+
+type WorkspaceSectionProps = SectionProps & {
+  organizationMeta?: WorkspaceOrganizationMeta;
+};
+
+const LICENSE_MODEL_LABELS: Record<LicenseModel, string> = {
+  hosted: "Hosted",
+  perpetual: "Perpetual",
+};
+
+const PLAN_TIER_LABELS: Record<PlanTier, string> = {
+  business: "Business",
+  enterprise: "Enterprise",
+  free: "Free",
+  perpetual: "Perpetual",
+  standard: "Standard",
+};
+
+const ENTITLEMENT_STATUS_META: Record<
+  EntitlementStatus,
+  { label: string; pillClass: string }
+> = {
+  active: { label: "Active", pillClass: "pill-success" },
+  cancelled: { label: "Cancelled", pillClass: "pill-neutral" },
+  past_due: { label: "Past due", pillClass: "pill-warning" },
+  suspended: { label: "Suspended", pillClass: "pill-danger" },
+  trialing: { label: "Trialing", pillClass: "pill-accent" },
+};
 
 const signupModeOptions: Array<{
   description: string;
@@ -60,7 +103,10 @@ const signupModeOptions: Array<{
   },
 ];
 
-export function WorkspaceSettings({ initialSettings }: SectionProps) {
+export function WorkspaceSettings({
+  initialSettings,
+  organizationMeta,
+}: WorkspaceSectionProps) {
   const form = useOrganizationForm(initialSettings, "workspace");
   const { errors, saving, setValue, values } = form;
 
@@ -69,8 +115,75 @@ export function WorkspaceSettings({ initialSettings }: SectionProps) {
     void form.save();
   }
 
+  const entitlementBadge = organizationMeta
+    ? ENTITLEMENT_STATUS_META[organizationMeta.entitlementStatus]
+    : null;
+
   return (
     <form className="space-y-5" noValidate onSubmit={handleSubmit}>
+      {organizationMeta && entitlementBadge ? (
+        <SettingsCard
+          action={
+            <span className={`pill ${entitlementBadge.pillClass}`}>
+              {entitlementBadge.label}
+            </span>
+          }
+          description="Your organisation's commercial licence, plan entitlement and tenant identifiers."
+          id="workspace-licence"
+          title="Organisation & licence"
+        >
+          <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="well space-y-1 p-3.5">
+              <dt className="text-xs font-semibold text-(--tertiary)">
+                Licence model
+              </dt>
+              <dd className="text-sm font-bold text-(--fg)">
+                {LICENSE_MODEL_LABELS[organizationMeta.licenseModel]}
+              </dd>
+            </div>
+            <div className="well space-y-1 p-3.5">
+              <dt className="text-xs font-semibold text-(--tertiary)">
+                Plan tier
+              </dt>
+              <dd className="text-sm font-bold text-(--fg)">
+                {PLAN_TIER_LABELS[organizationMeta.planTier]}
+              </dd>
+            </div>
+            <div className="well space-y-1 p-3.5">
+              <dt className="text-xs font-semibold text-(--tertiary)">
+                Organisation slug
+              </dt>
+              <dd className="truncate font-mono text-xs font-semibold text-(--fg)">
+                {organizationMeta.slug}
+              </dd>
+            </div>
+            <div className="well space-y-1 p-3.5">
+              <dt className="text-xs font-semibold text-(--tertiary)">
+                Organisation ID
+              </dt>
+              <dd className="truncate font-mono text-xs font-semibold text-(--fg)">
+                {organizationMeta.id}
+              </dd>
+            </div>
+          </dl>
+          {organizationMeta.seatLimit !== null ||
+          organizationMeta.envelopeLimitMonthly !== null ? (
+            <p className="text-xs leading-5 text-(--secondary)">
+              {organizationMeta.seatLimit !== null
+                ? `Seat limit: ${organizationMeta.seatLimit}`
+                : null}
+              {organizationMeta.seatLimit !== null &&
+              organizationMeta.envelopeLimitMonthly !== null
+                ? " · "
+                : null}
+              {organizationMeta.envelopeLimitMonthly !== null
+                ? `Monthly envelope limit: ${organizationMeta.envelopeLimitMonthly}`
+                : null}
+            </p>
+          ) : null}
+        </SettingsCard>
+      ) : null}
+
       <SettingsCard id="workspace-name" title="Workspace">
         <div className="grid gap-4 sm:grid-cols-2">
           <FieldShell
@@ -106,6 +219,28 @@ export function WorkspaceSettings({ initialSettings }: SectionProps) {
               value={values.supportAddress}
             />
           </div>
+        </div>
+      </SettingsCard>
+
+      <SettingsCard
+        description="Optional. Limit workspace invitations to specific email domains. This restriction applies only to invitations for this organisation and never affects other organisations or new sign-ups."
+        id="invitation-domains"
+        title="Invitation domain restrictions"
+      >
+        <div className="max-w-xl">
+          <FieldShell
+            disabled={saving}
+            error={errors.invitationAllowedDomains}
+            helper="Leave empty to allow inviting any email address. Separate multiple domains with commas."
+            label="Allowed invitation domains"
+            name="invitation-allowed-domains"
+            onChange={(event) =>
+              setValue("invitationAllowedDomains", event.target.value)
+            }
+            placeholder="yourcompany.com"
+            readOnly={false}
+            value={values.invitationAllowedDomains ?? ""}
+          />
         </div>
       </SettingsCard>
 

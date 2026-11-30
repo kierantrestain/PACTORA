@@ -5,6 +5,10 @@ import {
   type DbExecutor,
   type DbPool,
 } from "../db/connection.ts";
+import {
+  getDefaultInstallOrganizationId,
+  getPrimaryOrganizationIdForUser,
+} from "../organizations.ts";
 import { isAdministrator } from "./accounts.ts";
 import { type DeliveryStatus } from "./engine.ts";
 
@@ -83,19 +87,30 @@ export async function listDeliveries(
   {
     cursor,
     database = getDb(),
+    organizationId,
     search,
     status,
   }: {
     cursor?: string | null;
     database?: DbExecutor;
+    organizationId?: string;
     search?: string | null;
     status?: string | null;
   } = {},
 ): Promise<{ deliveries: DeliveryView[]; nextCursor: string | null }> {
-  const admin = await isAdministrator(userId, database);
+  const orgId =
+    organizationId ??
+    (await getPrimaryOrganizationIdForUser(userId, database)) ??
+    (await getDefaultInstallOrganizationId(database));
+
+  if (!orgId) {
+    return { deliveries: [], nextCursor: null };
+  }
+
+  const admin = await isAdministrator(userId, database, orgId);
   const after = decodeCursor(cursor);
-  const parameters: unknown[] = [];
-  const where: string[] = [];
+  const parameters: unknown[] = [orgId];
+  const where: string[] = [`organization_id = $1`];
 
   if (!admin) {
     parameters.push(userId);
@@ -170,8 +185,18 @@ export async function loadRetryableDelivery(
   userId: string,
   deliveryId: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<{ id: string; retryable: boolean } | null> {
-  const admin = await isAdministrator(userId, database);
+  const orgId =
+    organizationId ??
+    (await getPrimaryOrganizationIdForUser(userId, database)) ??
+    (await getDefaultInstallOrganizationId(database));
+
+  if (!orgId) {
+    return null;
+  }
+
+  const admin = await isAdministrator(userId, database, orgId);
   const row = await queryOne<{
     id: string;
     retryable: boolean;
@@ -181,9 +206,10 @@ export async function loadRetryableDelivery(
     `
       SELECT id, sender_user_id AS "senderUserId",
         (encrypted_payload IS NOT NULL AND status IN ('retrying', 'deferred')) AS retryable
-      FROM email_deliveries WHERE id = $1
+      FROM email_deliveries
+      WHERE id = $1 AND organization_id = $2
     `,
-    [deliveryId],
+    [deliveryId, orgId],
   );
 
   if (!row || (!admin && row.senderUserId !== userId)) {

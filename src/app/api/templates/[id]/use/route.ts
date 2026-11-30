@@ -49,6 +49,7 @@ export async function POST(request: Request, context: UseTemplateRouteContext) {
   try {
     const draft = await createDraftFromTemplate(session.user.id, id, body, {
       database: getDb(),
+      organizationId: session.organizationId,
     });
 
     return NextResponse.json(draft, { status: 201 });

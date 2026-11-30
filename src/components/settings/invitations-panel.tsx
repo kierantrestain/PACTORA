@@ -7,6 +7,8 @@ import { ShellButton } from "@/components/shared/form-shell";
 import { SettingsCard } from "@/components/settings/settings-frame";
 import { cn } from "@/lib/cn";
 
+import type { InvitationRole } from "@/lib/invitations";
+
 // Invitations to join the workspace, in Settings > Team & Permissions.
 // An invitation always gives a link to copy, so inviting works with no
 // email set up; when email is set up it is also sent.
@@ -17,9 +19,21 @@ type Invitation = {
   expiresAt: number;
   id: string;
   invitedByName: string | null;
-  role: "user" | "admin";
+  role: InvitationRole;
   status: "pending" | "accepted" | "expired" | "revoked";
 };
+
+function formatInvitationRole(role: InvitationRole): string {
+  if (role === "owner") {
+    return "Owner";
+  }
+
+  if (role === "admin") {
+    return "Administrator";
+  }
+
+  return "Member";
+}
 
 type CreateResponse = {
   emailError?: string | null;
@@ -48,10 +62,14 @@ async function fetchInvitations(): Promise<Invitation[] | string> {
     : (payload?.error ?? "Invitations could not be loaded.");
 }
 
-export function InvitationsPanel() {
+export function InvitationsPanel({
+  isOrgOwner = false,
+}: {
+  isOrgOwner?: boolean;
+}) {
   const [invitations, setInvitations] = useState<Invitation[] | null>(null);
   const [email, setEmail] = useState("");
-  const [role, setRole] = useState<"user" | "admin">("user");
+  const [role, setRole] = useState<"member" | "admin" | "owner">("member");
   const [pending, setPending] = useState(false);
   const [fieldError, setFieldError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -125,7 +143,7 @@ export function InvitationsPanel() {
       link: payload.link,
     });
     setEmail("");
-    setRole("user");
+    setRole("member");
     await load();
   }
 
@@ -199,12 +217,13 @@ export function InvitationsPanel() {
             disabled={pending}
             id="invite-role"
             onChange={(event) =>
-              setRole(event.target.value as "user" | "admin")
+              setRole(event.target.value as "member" | "admin" | "owner")
             }
             value={role}
           >
-            <option value="user">Member</option>
+            <option value="member">Member</option>
             <option value="admin">Administrator</option>
+            {isOrgOwner ? <option value="owner">Owner</option> : null}
           </select>
         </label>
         <ShellButton
@@ -280,8 +299,7 @@ export function InvitationsPanel() {
                   {invitation.email}
                 </p>
                 <p className="text-xs text-(--tertiary)">
-                  {invitation.role === "admin" ? "Administrator" : "Member"} ·
-                  invited{" "}
+                  {formatInvitationRole(invitation.role)} · invited{" "}
                   {invitation.invitedByName
                     ? `by ${invitation.invitedByName} `
                     : ""}

@@ -7,6 +7,10 @@ import {
   type DbExecutor,
   type DbPool,
 } from "../db/connection.ts";
+import {
+  getDefaultInstallOrganizationId,
+  getPrimaryOrganizationIdForUser,
+} from "../organizations.ts";
 import { signingStepOf } from "../signing-steps.ts";
 import type {
   EnvelopeStatus,
@@ -79,6 +83,7 @@ type EnvelopeRow = {
   evidenceKey: string | null;
   expiresAt: number | null;
   id: string;
+  organizationId: string;
   pageCount: number;
   sentAt: number | null;
   signatureLevel: string | null;
@@ -106,6 +111,7 @@ type SignerRow = {
 
 const ENVELOPE_COLUMNS = `
   e.id,
+  e.organization_id AS "organizationId",
   e.title,
   e.status,
   e.page_count AS "pageCount",
@@ -232,16 +238,40 @@ export function toApiEnvelope(
   };
 }
 
-/** One envelope the account can see, or null. */
+async function resolveEnvelopeOrgId(
+  userId: string,
+  organizationId: string | undefined,
+  database: DbExecutor,
+): Promise<string | null> {
+  if (organizationId) {
+    return organizationId;
+  }
+
+  return (
+    (await getPrimaryOrganizationIdForUser(userId, database)) ??
+    (await getDefaultInstallOrganizationId(database))
+  );
+}
+
+/** One envelope the account can see in this organisation, or null. */
 export async function getApiEnvelope(
   userId: string,
   envelopeId: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<ApiEnvelope | null> {
+  const orgId = await resolveEnvelopeOrgId(userId, organizationId, database);
+
+  if (!orgId) {
+    return null;
+  }
+
   const row = await queryOne<EnvelopeRow>(
     database,
-    `SELECT ${ENVELOPE_COLUMNS} FROM envelopes e WHERE e.id = $1 AND e.user_id = $2`,
-    [envelopeId, userId],
+    `SELECT ${ENVELOPE_COLUMNS}
+     FROM envelopes e
+     WHERE e.id = $1 AND e.user_id = $2 AND e.organization_id = $3`,
+    [envelopeId, userId, orgId],
   );
 
   if (!row) {
@@ -297,6 +327,7 @@ export async function getApiEnvelopeWithOwner(
   database: DbExecutor = getDb(),
 ): Promise<{
   envelope: ApiEnvelope;
+  organizationId: string;
   owner: { email: string; id: string; name: string };
 } | null> {
   return readOnOneSnapshot(database, (snapshot) =>
@@ -309,6 +340,7 @@ async function readApiEnvelopeWithOwner(
   database: DbExecutor,
 ): Promise<{
   envelope: ApiEnvelope;
+  organizationId: string;
   owner: { email: string; id: string; name: string };
 } | null> {
   const row = await queryOne<
@@ -333,6 +365,7 @@ async function readApiEnvelopeWithOwner(
 
   return {
     envelope: toApiEnvelope(row, signers.get(row.id) ?? []),
+    organizationId: row.organizationId,
     owner: { email: row.ownerEmail, id: row.ownerId, name: row.ownerName },
   };
 }
@@ -375,16 +408,23 @@ export const apiListQuerySchema = z.object({
 });
 
 /**
- * The account's envelopes, newest first, a page at a time. Null for a
- * cursor this API did not give out.
+ * The account's envelopes in this organisation, newest first, a page at a
+ * time. Null for a cursor this API did not give out.
  */
 export async function listApiEnvelopes(
   userId: string,
   query: z.infer<typeof apiListQuerySchema>,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<{ data: ApiEnvelope[]; nextCursor: string | null } | null> {
-  const values: unknown[] = [userId];
-  const clauses = ["e.user_id = $1"];
+  const orgId = await resolveEnvelopeOrgId(userId, organizationId, database);
+
+  if (!orgId) {
+    return { data: [], nextCursor: null };
+  }
+
+  const values: unknown[] = [userId, orgId];
+  const clauses = ["e.user_id = $1", "e.organization_id = $2"];
 
   if (query.status) {
     values.push(query.status);
@@ -448,11 +488,18 @@ export async function listApiEnvelopeEvents(
   userId: string,
   envelopeId: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ) {
+  const orgId = await resolveEnvelopeOrgId(userId, organizationId, database);
+
+  if (!orgId) {
+    return null;
+  }
+
   const owner = await queryOne<{ id: string }>(
     database,
-    `SELECT id FROM envelopes WHERE id = $1 AND user_id = $2`,
-    [envelopeId, userId],
+    `SELECT id FROM envelopes WHERE id = $1 AND user_id = $2 AND organization_id = $3`,
+    [envelopeId, userId, orgId],
   );
 
   if (!owner) {

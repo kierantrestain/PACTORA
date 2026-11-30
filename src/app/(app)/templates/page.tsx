@@ -1,5 +1,5 @@
 import { TemplatesShell } from "@/components/templates/templates-shell";
-import { getAuthSession } from "@/lib/auth/server";
+import { getTenantSession } from "@/lib/auth/tenant";
 import { getDb } from "@/lib/db/connection";
 import { listTemplatesForUser } from "@/lib/templates";
 
@@ -8,10 +8,14 @@ export default async function TemplatesPage() {
   let initialState: "error" | undefined;
 
   try {
-    const session = await getAuthSession();
+    const tenant = await getTenantSession();
 
-    templates = session
-      ? await listTemplatesForUser(session.user.id, getDb())
+    templates = tenant
+      ? await listTemplatesForUser(
+          tenant.user.id,
+          getDb(),
+          tenant.organizationId,
+        )
       : [];
   } catch {
     initialState = "error";

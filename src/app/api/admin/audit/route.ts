@@ -1,12 +1,13 @@
 import { NextResponse } from "next/server";
 
-import { exportSystemAuditCsv } from "@/lib/audit-export";
+import { toCsv } from "@/lib/audit-export";
 import { requireAdminSession } from "@/lib/auth/admin";
 import { logRouteError } from "@/lib/security/logging";
 import { getClientIpAddress, getRequestPathname } from "@/lib/security/request";
 import { buildContentDisposition } from "@/lib/services/storage";
 import {
   listSystemAuditEvents,
+  listSystemAuditEventsBetween,
   verifySystemAuditChain,
 } from "@/lib/services/system-audit";
 
@@ -40,12 +41,65 @@ export async function GET(request: Request) {
         readTimestamp(url.searchParams.get("to")) ??
         Math.floor(Date.now() / 1000);
       const from = readTimestamp(url.searchParams.get("from")) ?? 0;
-      const file = await exportSystemAuditCsv({ from, to });
+      const events = await listSystemAuditEventsBetween(
+        from,
+        to,
+        undefined,
+        sessionResult.organizationId,
+      );
+      const isoTime = (timestamp: number | null | undefined) =>
+        typeof timestamp === "number"
+          ? new Date(timestamp * 1000).toISOString()
+          : "";
+      const chainSummary = sessionResult.isPlatformAdmin
+        ? (() => verifySystemAuditChain())()
+        : null;
+      const resolvedChain = chainSummary ? await chainSummary : null;
+      const body = toCsv([
+        ["Organisation audit trail"],
+        ["From (UTC)", isoTime(from), "To (UTC)", isoTime(to)],
+        ["Exported at (UTC)", new Date().toISOString()],
+        [
+          "Hash chain check",
+          resolvedChain
+            ? resolvedChain.ok
+              ? `intact (${resolvedChain.events} events)`
+              : `BROKEN at sequence ${resolvedChain.brokenAtSequence}`
+            : `organisation-scoped (${events.length} events)`,
+        ],
+        [],
+        [
+          "sequence",
+          "time_utc",
+          "event",
+          "actor_email",
+          "actor_user_id",
+          "target_user_id",
+          "ip_address",
+          "user_agent",
+          "details",
+          "event_id",
+        ],
+        ...events.map((event) => [
+          event.sequence,
+          isoTime(event.createdAt),
+          event.event,
+          event.actorEmail,
+          event.actorUserId,
+          event.targetUserId,
+          event.ipAddress,
+          event.userAgent,
+          event.metadata,
+          event.id,
+        ]),
+      ]);
 
-      return new Response(file.body, {
+      return new Response(body, {
         headers: {
           ...noStore,
-          "content-disposition": buildContentDisposition(file.fileName),
+          "content-disposition": buildContentDisposition(
+            "organization-audit-trail.csv",
+          ),
           "content-type": "text/csv; charset=utf-8",
           "x-content-type-options": "nosniff",
         },
@@ -56,12 +110,13 @@ export async function GET(request: Request) {
     const events = await listSystemAuditEvents({
       before: Number.isInteger(before) && before > 0 ? before : null,
       limit: 50,
+      organizationId: sessionResult.organizationId,
     });
+    const chain = sessionResult.isPlatformAdmin
+      ? await verifySystemAuditChain()
+      : { events: events.length, ok: true as const };
 
-    return NextResponse.json(
-      { chain: await verifySystemAuditChain(), events },
-      { headers: noStore },
-    );
+    return NextResponse.json({ chain, events }, { headers: noStore });
   } catch (error) {
     logRouteError(error, {
       category: "system_audit_read_failure",

@@ -28,14 +28,13 @@ import { TeamsPanel } from "@/components/settings/teams-panel";
 import { UpdatesPanel } from "@/components/settings/updates-panel";
 import { WebhooksPanel } from "@/components/settings/webhooks-panel";
 import { accountClosureBlock } from "@/lib/account";
-import { isAdminUser } from "@/lib/auth/admin";
-import { getAuthSession } from "@/lib/auth/server";
 import { readSsoConfig } from "@/lib/auth/sso";
+import { getTenantSession } from "@/lib/auth/tenant";
 import { toOrganizationSettingsView } from "@/lib/organization-settings";
 import {
-  getSettings,
-  readStoredSettings,
-  resolveSettings,
+  getOrganizationSettings,
+  readOrganizationSettings,
+  resolveOrganizationSettings,
 } from "@/lib/settings";
 import { userHasPassword, usesTwoFactor } from "@/lib/sign-in-security";
 import { getUpdateStatus } from "@/lib/software-update";
@@ -56,26 +55,34 @@ export default async function SettingsSectionPage({
     notFound();
   }
 
-  const session = await getAuthSession();
+  const tenant = await getTenantSession();
 
-  if (!session) {
+  if (!tenant) {
     redirect("/login");
   }
 
-  const [isAdmin, settings] = await Promise.all([
-    isAdminUser(session.user.id),
-    getSettings(),
-  ]);
+  const settings = await getOrganizationSettings(tenant.organizationId);
   const section = findSection(sectionId);
 
-  if (!canOpenSection(section, { hosted: settings.hosted, isAdmin })) {
+  if (
+    !canOpenSection(section, {
+      hosted: settings.hosted,
+      isAdmin: tenant.isOrgAdmin,
+      isPlatformAdmin: tenant.isPlatformAdmin,
+    })
+  ) {
     redirect("/settings/profile");
   }
 
   // Read fresh, not from the short-lived cache, so a form never shows a
   // value that was just replaced.
-  const organization = isAdmin
-    ? toOrganizationSettingsView(resolveSettings(await readStoredSettings()))
+  const organization = tenant.isOrgAdmin
+    ? toOrganizationSettingsView(
+        resolveOrganizationSettings(
+          await readOrganizationSettings(tenant.organizationId),
+          tenant.organizationId,
+        ),
+      )
     : null;
   const header = (
     <SettingsPageHeader
@@ -87,8 +94,8 @@ export default async function SettingsSectionPage({
   switch (sectionId) {
     case "profile": {
       const [closureBlockedReason, hasPassword] = await Promise.all([
-        accountClosureBlock(session.user).catch(() => null),
-        userHasPassword(session.user.id),
+        accountClosureBlock(tenant.user).catch(() => null),
+        userHasPassword(tenant.user.id),
       ]);
 
       return (
@@ -97,12 +104,12 @@ export default async function SettingsSectionPage({
           <SettingsShell
             closureBlockedReason={closureBlockedReason}
             initialProfile={{
-              email: session.user.email,
-              fullName: session.user.name,
+              email: tenant.user.email,
+              fullName: tenant.user.name,
             }}
             part="account"
             twoFactor={{
-              enabled: usesTwoFactor(session.user),
+              enabled: usesTwoFactor(tenant.user),
               hasPassword,
               required: settings.requireTwoFactor,
               ssoProviderName: readSsoConfig()?.name ?? null,
@@ -112,19 +119,19 @@ export default async function SettingsSectionPage({
       );
     }
     case "security": {
-      const hasPassword = await userHasPassword(session.user.id);
+      const hasPassword = await userHasPassword(tenant.user.id);
 
       return (
         <div className="space-y-5">
           {header}
           <SettingsShell
             initialProfile={{
-              email: session.user.email,
-              fullName: session.user.name,
+              email: tenant.user.email,
+              fullName: tenant.user.name,
             }}
             part="security"
             twoFactor={{
-              enabled: usesTwoFactor(session.user),
+              enabled: usesTwoFactor(tenant.user),
               hasPassword,
               required: settings.requireTwoFactor,
               ssoProviderName: readSsoConfig()?.name ?? null,
@@ -147,15 +154,30 @@ export default async function SettingsSectionPage({
       return (
         <div className="space-y-5">
           {header}
-          <WorkspaceSettings initialSettings={organization!} />
+          <WorkspaceSettings
+            initialSettings={organization!}
+            organizationMeta={{
+              entitlementStatus: tenant.activeOrganization.entitlementStatus,
+              envelopeLimitMonthly:
+                tenant.activeOrganization.envelopeLimitMonthly,
+              id: tenant.activeOrganization.id,
+              licenseModel: tenant.activeOrganization.licenseModel,
+              planTier: tenant.activeOrganization.planTier,
+              seatLimit: tenant.activeOrganization.seatLimit,
+              slug: tenant.activeOrganization.slug,
+            }}
+          />
         </div>
       );
     case "team":
       return (
         <div className="space-y-5">
           {header}
-          <InvitationsPanel />
-          <PeoplePanel part11Mode={organization!.part11Mode} />
+          <InvitationsPanel isOrgOwner={tenant.isOrgOwner} />
+          <PeoplePanel
+            isOrgOwner={tenant.isOrgOwner}
+            part11Mode={organization!.part11Mode}
+          />
           <TeamsPanel />
         </div>
       );
@@ -164,7 +186,7 @@ export default async function SettingsSectionPage({
         <div className="space-y-5">
           {header}
           <EmailIntegrationsPanel
-            currentUser={{ email: session.user.email, name: session.user.name }}
+            currentUser={{ email: tenant.user.email, name: tenant.user.name }}
             initialOutcome={{
               connected:
                 typeof query.connected === "string"
@@ -175,7 +197,7 @@ export default async function SettingsSectionPage({
                   ? query.error.slice(0, 64)
                   : undefined,
             }}
-            isAdmin={isAdmin}
+            isAdmin={tenant.isOrgAdmin}
           />
         </div>
       );
@@ -197,7 +219,7 @@ export default async function SettingsSectionPage({
       return (
         <div className="space-y-5">
           {header}
-          <NotificationsPanel isAdmin={isAdmin} />
+          <NotificationsPanel isAdmin={tenant.isOrgAdmin} />
         </div>
       );
     case "data":
@@ -221,9 +243,11 @@ export default async function SettingsSectionPage({
               <EmbeddingPanel />
             </>
           ) : null}
-          <div className="scroll-mt-28" id="updates">
-            <UpdatesPanel initialStatus={getUpdateStatus(null)} />
-          </div>
+          {tenant.isPlatformAdmin ? (
+            <div className="scroll-mt-28" id="updates">
+              <UpdatesPanel initialStatus={getUpdateStatus(null)} />
+            </div>
+          ) : null}
         </div>
       );
   }

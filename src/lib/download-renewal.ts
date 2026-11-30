@@ -3,7 +3,7 @@ import {
   renewRecipientDownloadLinks,
   type RenewedDownloadLinks,
 } from "./downloads.ts";
-import { getBranding } from "./settings.ts";
+import { getBranding, getOrganizationBranding } from "./settings.ts";
 import { recordEmailSent } from "./services/audit.ts";
 import { createEmailService, type EmailService } from "./services/email.ts";
 import { withUserEmailLegalFooter } from "./services/email-legal-footer.ts";
@@ -20,11 +20,12 @@ export async function sendFreshDownloadLinks(
     emailService = createEmailService(),
   }: { database?: DbExecutor; emailService?: EmailService } = {},
 ): Promise<RenewedDownloadLinks> {
-  const branding = await getBranding();
-
   return renewRecipientDownloadLinks(token, {
     database,
-    async sendLinks({ envelope, evidenceUrl, signedUrl, signer }) {
+    async sendLinks({ envelope, evidenceUrl, organizationId, signedUrl, signer }) {
+      const branding = organizationId
+        ? await getOrganizationBranding(organizationId, process.env, database)
+        : await getBranding();
       const subject = `New download links for "${envelope.title}"`;
       const textBody = [
         `Hi ${signer.name},`,
@@ -48,7 +49,9 @@ export async function sendFreshDownloadLinks(
       ].join("");
       const body = withUserEmailLegalFooter({ htmlBody, textBody }, branding);
       const delivery = await emailService.send({
+        envelopeId: envelope.id,
         htmlBody: body.htmlBody,
+        organizationId: organizationId ?? undefined,
         subject,
         template: "download_links",
         textBody: body.textBody,

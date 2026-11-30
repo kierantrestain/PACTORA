@@ -1,4 +1,10 @@
-import { buildBranding, type Branding } from "./branding.ts";
+import {
+  buildBranding,
+  HOSTED_BRANDING,
+  PLATFORM_BRANDING,
+  SIGNUDOC_NAME,
+  type Branding,
+} from "./branding.ts";
 import {
   afterCommit,
   type DbExecutor,
@@ -13,7 +19,12 @@ import {
   type SignupMode,
   type SignupPolicy,
 } from "./signup-policy.ts";
-import { getEnv, isHostedMode, type EnvSource } from "./utils/env.ts";
+import {
+  getEnv,
+  isHostedMode,
+  isMultiTenantHosted,
+  type EnvSource,
+} from "./utils/env.ts";
 
 // Install-wide settings: one row in app_settings, written by the first-run
 // setup page and by an administrator in Settings.
@@ -200,6 +211,10 @@ type SettingsCache = {
    * same process (a dev reload) has none.
    */
   generation?: number;
+  orgSettings?: Map<
+    string,
+    { expiresAt: number; generation: number; value: OrganizationAppSettings | null }
+  >;
   settings: { expiresAt: number; value: AppSettings | null } | null;
   setupCompleteUntil: number;
 };
@@ -212,15 +227,54 @@ declare global {
 // module in one process shares it and a change clears it for all of them.
 const cache: SettingsCache = (globalThis.__signudocSettingsCache ??= {
   generation: 0,
+  orgSettings: new Map(),
   settings: null,
   setupCompleteUntil: 0,
 });
 
-export function invalidateSettingsCache() {
+export function invalidateSettingsCache(organizationId?: string) {
   cache.generation = (cache.generation ?? 0) + 1;
   cache.settings = null;
   cache.setupCompleteUntil = 0;
+
+  if (!cache.orgSettings) {
+    cache.orgSettings = new Map();
+  }
+
+  if (organizationId) {
+    cache.orgSettings.delete(organizationId);
+  } else {
+    cache.orgSettings.clear();
+  }
 }
+
+export type OrganizationAppSettings = AppSettings & {
+  entitlementStatus: "active" | "trialing" | "past_due" | "suspended" | "cancelled";
+  envelopeLimitMonthly: number | null;
+  invitationAllowedDomains: string[];
+  isDefaultInstall: boolean;
+  licenseModel: "hosted" | "perpetual";
+  organizationId: string;
+  planTier: "free" | "standard" | "business" | "enterprise" | "perpetual";
+  seatLimit: number | null;
+  slug: string;
+};
+
+export type ResolvedOrganizationSettings = ResolvedSettings & {
+  entitlementStatus: OrganizationAppSettings["entitlementStatus"];
+  envelopeLimitMonthly: number | null;
+  invitationAllowedDomains: string[];
+  isDefaultInstall: boolean;
+  licenseModel: OrganizationAppSettings["licenseModel"];
+  organizationId: string;
+  planTier: OrganizationAppSettings["planTier"];
+  seatLimit: number | null;
+  slug: string;
+};
+
+export type OrganizationSettingsUpdate = SettingsUpdate & {
+  invitationAllowedDomains?: string[];
+};
 
 /**
  * True when a query failed because a table or column from a newer migration
@@ -393,6 +447,7 @@ export async function saveSettings(
 async function saveSettingsLocked(
   update: SettingsUpdate,
   database: DbExecutor,
+  options: { syncDefaultOrg?: boolean } = {},
 ): Promise<AppSettings> {
   await database.query(`SELECT id FROM app_settings WHERE id FOR UPDATE`);
 
@@ -479,9 +534,60 @@ async function saveSettingsLocked(
     ],
   );
 
+  // Sync legacy single-install app_settings writes into the default
+  // organisation row so both tables stay consistent for self-hosted installs.
+  if (options.syncDefaultOrg !== false) {
+    try {
+      await database.query(
+        `
+          update public.organizations
+             set name = coalesce(nullif(btrim($1), ''), name),
+                 allowed_email_domains = $2,
+                 email_ready_at = $3,
+                 privacy_url = $4,
+                 sender_address = $5,
+                 signup_mode = $6,
+                 support_address = $7,
+                 terms_url = $8,
+                 retention_days = $9,
+                 brand_color = $10,
+                 part11_mode = $11,
+                 require_two_factor = $12,
+                 session_idle_minutes = $13,
+                 session_max_hours = $14,
+                 consent_disclosure = $15,
+                 updated_at = $16
+           where is_default_install = true
+        `,
+        [
+          next.organizationName,
+          next.allowedEmailDomains,
+          next.emailReadyAt,
+          next.privacyUrl,
+          next.senderAddress,
+          next.signupMode,
+          next.supportAddress,
+          next.termsUrl,
+          next.retentionDays,
+          next.brandColor,
+          next.part11Mode,
+          next.requireTwoFactor,
+          next.sessionIdleMinutes,
+          next.sessionMaxHours,
+          next.consentDisclosure,
+          now,
+        ],
+      );
+    } catch (error) {
+      if (!isMissingSchemaError(error)) {
+        throw error;
+      }
+    }
+  }
+
   // Inside a transaction, clear once it commits: a page that read the old row
   // in between would otherwise keep it cached.
-  afterCommit(database, invalidateSettingsCache);
+  afterCommit(database, () => invalidateSettingsCache());
 
   return row ? mapSettingsRow(row) : next;
 }
@@ -630,6 +736,14 @@ export async function evaluateSignupRequest(
   env: EnvSource = process.env,
   database: DbExecutor = getDb(),
 ): Promise<SignupDecision | SetupRequiredDecision> {
+  // Multi-tenant hosted platform accepts any valid email address (Gmail,
+  // Outlook, iCloud, corporate domains) so independent businesses can create
+  // their own organisations. Organisation-level email-domain policies apply
+  // only to invitations for that organisation, never to global signup.
+  if (isMultiTenantHosted(env)) {
+    return { allowed: true };
+  }
+
   const setupState =
     cache.setupCompleteUntil > Date.now()
       ? ({ status: "complete" } as const)
@@ -652,4 +766,352 @@ export async function evaluateSignupRequest(
 /** True when every visitor should be sent to the setup page. */
 export async function isFreshInstall(): Promise<boolean> {
   return (await getSetupState()).status === "fresh";
+}
+
+type OrganizationSettingsRow = {
+  allowed_email_domains: string[] | null;
+  brand_color: string | null;
+  consent_disclosure: string | null;
+  email_ready_at: number | null;
+  entitlement_status: OrganizationAppSettings["entitlementStatus"];
+  envelope_limit_monthly: number | null;
+  id: string;
+  invitation_allowed_domains: string[] | null;
+  is_default_install: boolean;
+  license_model: OrganizationAppSettings["licenseModel"];
+  logo_hash: string | null;
+  name: string;
+  part11_mode: boolean;
+  plan_tier: OrganizationAppSettings["planTier"];
+  privacy_url: string | null;
+  require_two_factor: boolean;
+  retention_days: number | null;
+  seat_limit: number | null;
+  sender_address: string | null;
+  session_idle_minutes: number | null;
+  session_max_hours: number | null;
+  signup_mode: SignupMode;
+  slug: string;
+  support_address: string | null;
+  terms_url: string | null;
+};
+
+const ORGANIZATION_SETTINGS_COLUMNS = `
+  id,
+  slug,
+  name,
+  is_default_install,
+  allowed_email_domains,
+  invitation_allowed_domains,
+  brand_color,
+  consent_disclosure,
+  email_ready_at,
+  logo_hash,
+  part11_mode,
+  privacy_url,
+  require_two_factor,
+  retention_days,
+  sender_address,
+  session_idle_minutes,
+  session_max_hours,
+  signup_mode,
+  support_address,
+  terms_url,
+  license_model,
+  plan_tier,
+  entitlement_status,
+  seat_limit,
+  envelope_limit_monthly
+`;
+
+function mapOrganizationSettingsRow(
+  row: OrganizationSettingsRow,
+): OrganizationAppSettings {
+  return {
+    allowedEmailDomains: row.allowed_email_domains ?? [],
+    brandColor: row.brand_color ?? null,
+    consentDisclosure: row.consent_disclosure ?? null,
+    emailReadyAt: row.email_ready_at,
+    entitlementStatus: row.entitlement_status,
+    envelopeLimitMonthly: row.envelope_limit_monthly ?? null,
+    invitationAllowedDomains: row.invitation_allowed_domains ?? [],
+    isDefaultInstall: row.is_default_install,
+    licenseModel: row.license_model,
+    logoVersion: row.logo_hash ?? null,
+    organizationId: row.id,
+    organizationName:
+      row.name.trim().toLowerCase() === SIGNUDOC_NAME.toLowerCase()
+        ? null
+        : row.name,
+    part11Mode: row.part11_mode ?? false,
+    planTier: row.plan_tier,
+    privacyUrl: row.privacy_url,
+    requireTwoFactor: row.require_two_factor ?? false,
+    retentionDays: row.retention_days ?? null,
+    seatLimit: row.seat_limit ?? null,
+    senderAddress: row.sender_address,
+    sessionIdleMinutes: row.session_idle_minutes ?? null,
+    sessionMaxHours: row.session_max_hours ?? null,
+    setupCompletedAt: 1,
+    signupMode: row.signup_mode,
+    slug: row.slug,
+    supportAddress: row.support_address,
+    termsUrl: row.terms_url,
+  };
+}
+
+export async function readOrganizationSettings(
+  organizationId: string,
+  database: DbExecutor = getDb(),
+): Promise<OrganizationAppSettings | null> {
+  const row = await queryOne<OrganizationSettingsRow>(
+    database,
+    `select ${ORGANIZATION_SETTINGS_COLUMNS}
+       from public.organizations
+      where id = $1`,
+    [organizationId],
+  );
+
+  return row ? mapOrganizationSettingsRow(row) : null;
+}
+
+export function resolveOrganizationSettings(
+  stored: OrganizationAppSettings | null,
+  organizationId: string,
+  env: EnvSource = process.env,
+): ResolvedOrganizationSettings {
+  const emailEnv = getEnv(env).email;
+  const hostedLegacy = isHostedMode(env);
+  const base: OrganizationAppSettings = stored ?? {
+    ...UNSET_SETTINGS,
+    entitlementStatus: "active",
+    envelopeLimitMonthly: null,
+    invitationAllowedDomains: [],
+    isDefaultInstall: false,
+    licenseModel: isMultiTenantHosted(env) ? "hosted" : "perpetual",
+    organizationId,
+    planTier: isMultiTenantHosted(env) ? "standard" : "perpetual",
+    seatLimit: null,
+    signupMode: "closed",
+    slug: organizationId,
+  };
+
+  return {
+    ...base,
+    // Every organisation in multi-tenant hosted mode manages its own branding,
+    // disclosure, retention, security and email settings independently.
+    consentDisclosure: hostedLegacy ? null : base.consentDisclosure,
+    hosted: hostedLegacy,
+    senderAddress: base.senderAddress ?? emailEnv.senderAddress ?? null,
+    senderAddressFromEnv:
+      base.senderAddress === null && emailEnv.senderAddress !== undefined,
+    supportAddress: base.supportAddress ?? emailEnv.supportAddress ?? null,
+    supportAddressFromEnv:
+      base.supportAddress === null && emailEnv.supportAddress !== undefined,
+  };
+}
+
+export async function getOrganizationSettings(
+  organizationId: string,
+  env: EnvSource = process.env,
+  database?: DbExecutor,
+): Promise<ResolvedOrganizationSettings> {
+  if (database) {
+    return resolveOrganizationSettings(
+      await readOrganizationSettings(organizationId, database),
+      organizationId,
+      env,
+    );
+  }
+
+  const now = Date.now();
+  const map = (cache.orgSettings ??= new Map());
+  const cached = map.get(organizationId);
+
+  if (cached && cached.expiresAt > now) {
+    return resolveOrganizationSettings(cached.value, organizationId, env);
+  }
+
+  const generation = cache.generation ?? 0;
+  const value = await readOrganizationSettings(organizationId);
+
+  if ((cache.generation ?? 0) === generation) {
+    map.set(organizationId, {
+      expiresAt: now + SETTINGS_CACHE_MS,
+      generation,
+      value,
+    });
+  }
+
+  return resolveOrganizationSettings(value, organizationId, env);
+}
+
+export async function getOrganizationBranding(
+  organizationId: string,
+  env: EnvSource = process.env,
+  database?: DbExecutor,
+): Promise<Branding> {
+  const settings = await getOrganizationSettings(organizationId, env, database);
+  const includeOrgParam =
+    isMultiTenantHosted(env) || organizationId !== "org_default";
+
+  return buildBranding(settings, {
+    organizationId: includeOrgParam ? organizationId : null,
+  });
+}
+
+/**
+ * Branding for unauthenticated auth screens (/login, /signup, /forgot-password,
+ * /reset-password). In multi-tenant hosted mode this MUST stay neutral PACTORA
+ * branding so the original organisation's name, logo or email domain is never
+ * exposed to unrelated prospective customers.
+ */
+export async function getPublicAuthBranding(
+  env: EnvSource = process.env,
+): Promise<Branding> {
+  if (isMultiTenantHosted(env)) {
+    if (isHostedMode(env)) {
+      return { ...HOSTED_BRANDING, signupAvailable: true };
+    }
+
+    return { ...PLATFORM_BRANDING, signupAvailable: true };
+  }
+
+  return getBranding(env);
+}
+
+export async function saveOrganizationSettings(
+  organizationId: string,
+  update: OrganizationSettingsUpdate,
+  database: DbExecutor = getDb(),
+): Promise<OrganizationAppSettings> {
+  if ("connect" in database && "totalCount" in database) {
+    return withTransaction(
+      (client) => saveOrganizationSettingsLocked(organizationId, update, client),
+      database as DbPool,
+    );
+  }
+
+  return saveOrganizationSettingsLocked(organizationId, update, database);
+}
+
+async function saveOrganizationSettingsLocked(
+  organizationId: string,
+  update: OrganizationSettingsUpdate,
+  database: DbExecutor,
+): Promise<OrganizationAppSettings> {
+  await database.query(
+    `select id from public.organizations where id = $1 for update`,
+    [organizationId],
+  );
+
+  const current = await readOrganizationSettings(organizationId, database);
+
+  if (!current) {
+    throw new Error(`Organisation "${organizationId}" does not exist.`);
+  }
+
+  const next: OrganizationAppSettings = {
+    ...current,
+    ...update,
+    organizationName:
+      update.organizationName !== undefined
+        ? update.organizationName?.trim() || current.organizationName
+        : current.organizationName,
+  };
+
+  if (
+    update.senderAddress !== undefined &&
+    update.senderAddress !== current.senderAddress &&
+    update.emailReadyAt === undefined
+  ) {
+    next.emailReadyAt = null;
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  const row = await queryOne<OrganizationSettingsRow>(
+    database,
+    `update public.organizations
+        set name = $2,
+            allowed_email_domains = $3,
+            invitation_allowed_domains = $4,
+            email_ready_at = $5,
+            privacy_url = $6,
+            sender_address = $7,
+            signup_mode = $8,
+            support_address = $9,
+            terms_url = $10,
+            retention_days = $11,
+            brand_color = $12,
+            part11_mode = $13,
+            require_two_factor = $14,
+            session_idle_minutes = $15,
+            session_max_hours = $16,
+            consent_disclosure = $17,
+            updated_at = $18
+      where id = $1
+      returning ${ORGANIZATION_SETTINGS_COLUMNS}`,
+    [
+      organizationId,
+      next.organizationName ?? current.organizationName ?? "Workspace",
+      next.allowedEmailDomains,
+      next.invitationAllowedDomains,
+      next.emailReadyAt,
+      next.privacyUrl,
+      next.senderAddress,
+      next.signupMode,
+      next.supportAddress,
+      next.termsUrl,
+      next.retentionDays,
+      next.brandColor,
+      next.part11Mode,
+      next.requireTwoFactor,
+      next.sessionIdleMinutes,
+      next.sessionMaxHours,
+      next.consentDisclosure,
+      now,
+    ],
+  );
+
+  // Keep legacy app_settings synchronized for the default self-hosted install.
+  if (current.isDefaultInstall) {
+    await saveSettingsLocked(update, database, { syncDefaultOrg: false });
+  }
+
+  afterCommit(database, () => invalidateSettingsCache(organizationId));
+
+  return row ? mapOrganizationSettingsRow(row) : next;
+}
+
+export async function markOrganizationEmailReady(
+  organizationId: string,
+  ready: boolean,
+  checked: CheckedSender,
+  database: DbExecutor = getDb(),
+): Promise<void> {
+  const now = Math.floor(Date.now() / 1000);
+
+  const row = await queryOne<{ is_default_install: boolean }>(
+    database,
+    `update public.organizations
+        set email_ready_at = $2, updated_at = $3
+      where id = $1
+        and (email_ready_at is null) = $4
+        and ($5::boolean or sender_address is not distinct from $6)
+      returning is_default_install`,
+    [
+      organizationId,
+      ready ? now : null,
+      now,
+      ready,
+      checked.senderAddressFromEnv,
+      checked.senderAddressFromEnv ? null : checked.senderAddress,
+    ],
+  );
+
+  if (row?.is_default_install) {
+    await markEmailReady(ready, checked, database);
+  }
+
+  invalidateSettingsCache(organizationId);
 }

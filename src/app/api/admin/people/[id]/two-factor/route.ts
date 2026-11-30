@@ -51,6 +51,7 @@ export async function DELETE(request: Request, context: PersonRouteContext) {
   const actor = {
     email: session.user.email,
     ipAddress: getClientIpAddress(request.headers),
+    organizationId: session.organizationId,
     userAgent: getRequestUserAgent(request.headers),
     userId: session.user.id,
   };
@@ -66,10 +67,17 @@ export async function DELETE(request: Request, context: PersonRouteContext) {
   }
 
   try {
-    await resetTwoFactor(actor, id);
+    await resetTwoFactor(actor, id, undefined, session.organizationId);
 
     return NextResponse.json(
-      { ...(await listPeople({ search })), you: session.user.id },
+      {
+        ...(await listPeople({
+          organizationId: session.organizationId,
+          search,
+        })),
+        actorRole: session.organizationRole,
+        you: session.user.id,
+      },
       { headers: noStore },
     );
   } catch (error) {

@@ -1,7 +1,7 @@
 import { notFound } from "next/navigation";
 
 import { DocumentEditor } from "@/components/builder/document-editor";
-import { getAuthSession } from "@/lib/auth/server";
+import { getTenantSession } from "@/lib/auth/tenant";
 import { getDb } from "@/lib/db/connection";
 import { getBuilderDocument } from "@/lib/document-builder/store";
 
@@ -11,18 +11,23 @@ export default async function BuilderDocumentPage({
   params: Promise<{ id: string }>;
 }) {
   const { id } = await params;
-  const session = await getAuthSession();
-  const document = session
-    ? await getBuilderDocument(session.user.id, id, getDb())
+  const tenant = await getTenantSession();
+  const document = tenant
+    ? await getBuilderDocument(
+        tenant.user.id,
+        id,
+        getDb(),
+        tenant.organizationId,
+      )
     : null;
 
-  if (!document) {
+  if (!document || !tenant) {
     notFound();
   }
 
   return (
     <DocumentEditor
-      currentUser={{ email: session!.user.email, name: session!.user.name }}
+      currentUser={{ email: tenant.user.email, name: tenant.user.name }}
       document={document}
     />
   );

@@ -14,6 +14,7 @@ import {
   loadAccount,
   openCredentials,
   recordAccountOutcome,
+  resolveEmailOrganizationId,
   saveAccountCredentials,
   sealCredentials,
   type AccountActor,
@@ -112,6 +113,7 @@ export type OAuthOptions = {
   env?: EnvSource;
   fetch?: typeof fetch;
   now?: () => number;
+  organizationId?: string;
 };
 
 export class OAuthFlowError extends Error {
@@ -259,14 +261,23 @@ export async function startOAuth(
   }
 
   const client = requireClient(preset.oauth, env);
+  const orgId = await resolveEmailOrganizationId(
+    actor.userId,
+    options.organizationId ?? actor.organizationId,
+    database,
+  );
   let scope = input.scope;
 
   if (input.reconnectAccountId) {
-    const account = await loadAccount(input.reconnectAccountId, database);
+    const account = await loadAccount(
+      input.reconnectAccountId,
+      database,
+      orgId,
+    );
 
     if (
       !account ||
-      !(await canManageAccount(actor.userId, account, database))
+      !(await canManageAccount(actor.userId, account, database, orgId))
     ) {
       throw new OAuthFlowError(
         "not_found",
@@ -287,7 +298,7 @@ export async function startOAuth(
 
   if (
     scope === "organization" &&
-    !(await isAdministrator(actor.userId, database))
+    !(await isAdministrator(actor.userId, database, orgId))
   ) {
     throw new OAuthFlowError(
       "forbidden",
@@ -308,13 +319,14 @@ export async function startOAuth(
   await database.query(
     `
       INSERT INTO email_oauth_states (
-        state_hash, user_id, preset_id, scope, reconnect_account_id,
-        encrypted_verifier, created_at, expires_at
+        state_hash, organization_id, user_id, preset_id, scope,
+        reconnect_account_id, encrypted_verifier, created_at, expires_at
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
     `,
     [
       stateHash,
+      orgId,
       actor.userId,
       preset.id,
       scope,
@@ -358,6 +370,7 @@ export async function startOAuth(
 type ConsumedState = {
   encryptedVerifier: string;
   expiresAt: number;
+  organizationId: string;
   presetId: ProviderPresetId;
   reconnectAccountId: string | null;
   scope: AccountScope;
@@ -382,6 +395,7 @@ export async function consumeOAuthState(
       WHERE state_hash = $1 AND consumed_at IS NULL
       RETURNING
         state_hash AS "stateHash",
+        organization_id AS "organizationId",
         user_id AS "userId",
         preset_id AS "presetId",
         scope,
@@ -403,6 +417,16 @@ export async function consumeOAuthState(
     throw new OAuthFlowError(
       "invalid_state",
       "That sign-in was started by someone else. Start again from Settings.",
+    );
+  }
+
+  if (
+    options.organizationId !== undefined &&
+    row.organizationId !== options.organizationId
+  ) {
+    throw new OAuthFlowError(
+      "invalid_state",
+      "That sign-in was started in another organisation. Start again from Settings.",
     );
   }
 
@@ -649,7 +673,10 @@ export async function completeOAuth(
     );
   }
 
-  const state = await consumeOAuthState(actor.userId, params.state, options);
+  const state = await consumeOAuthState(actor.userId, params.state, {
+    ...options,
+    organizationId: options.organizationId ?? actor.organizationId,
+  });
   const preset = getPreset(state.presetId);
   const provider = preset.oauth!;
 
@@ -736,11 +763,15 @@ export async function completeOAuth(
 
   return withTransaction(async (tx) => {
     let target: EmailAccountRecord | null = null;
+    const orgId = state.organizationId;
 
     if (state.reconnectAccountId) {
-      target = await loadAccount(state.reconnectAccountId, tx);
+      target = await loadAccount(state.reconnectAccountId, tx, orgId);
 
-      if (!target || !(await canManageAccount(actor.userId, target, tx))) {
+      if (
+        !target ||
+        !(await canManageAccount(actor.userId, target, tx, orgId))
+      ) {
         throw new OAuthFlowError(
           "not_found",
           "That email account no longer exists.",
@@ -761,7 +792,7 @@ export async function completeOAuth(
     } else {
       if (
         state.scope === "organization" &&
-        !(await isAdministrator(actor.userId, tx))
+        !(await isAdministrator(actor.userId, tx, orgId))
       ) {
         throw new OAuthFlowError(
           "forbidden",
@@ -775,13 +806,20 @@ export async function completeOAuth(
         `
           SELECT ${ACCOUNT_COLUMNS}
           FROM email_accounts a
-          WHERE a.scope = $1
+          WHERE a.organization_id = $5
+            AND a.scope = $1
             AND a.provider = $2
             AND lower(a.email_address) = $3
             AND (a.scope = 'organization' OR a.owner_user_id = $4)
           FOR UPDATE
         `,
-        [state.scope, preset.provider, identity.emailAddress, actor.userId],
+        [
+          state.scope,
+          preset.provider,
+          identity.emailAddress,
+          actor.userId,
+          orgId,
+        ],
       );
 
       if (
@@ -808,9 +846,15 @@ export async function completeOAuth(
               oauth_scope = $3,
               last_error = NULL,
               updated_at = $4
-          WHERE id = $1
+          WHERE id = $1 AND organization_id = $5
         `,
-        [target.id, identity.providerAccountId, credentials.scope, timestamp],
+        [
+          target.id,
+          identity.providerAccountId,
+          credentials.scope,
+          timestamp,
+          orgId,
+        ],
       );
 
       return { accountId: target.id };
@@ -821,14 +865,16 @@ export async function completeOAuth(
     await tx.query(
       `
         INSERT INTO email_accounts (
-          id, scope, owner_user_id, created_by_user_id, provider, preset_id,
-          email_address, status, encrypted_credentials, provider_account_id,
-          oauth_scope, is_default, shared_with, created_at, updated_at
+          id, organization_id, scope, owner_user_id, created_by_user_id,
+          provider, preset_id, email_address, status, encrypted_credentials,
+          provider_account_id, oauth_scope, is_default, shared_with,
+          created_at, updated_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, 'connected', $8, $9, $10, false, 'nobody', $11, $11)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'connected', $9, $10, $11, false, 'nobody', $12, $12)
       `,
       [
         id,
+        orgId,
         state.scope,
         state.scope === "personal" ? actor.userId : null,
         actor.userId,

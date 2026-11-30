@@ -20,9 +20,9 @@ import { readLimitedBody } from "./utils/limited-body.ts";
 
 const noStore = { "cache-control": "private, no-store" };
 
-export async function respondWithTeams(status = 200) {
+export async function respondWithTeams(organizationId?: string, status = 200) {
   return NextResponse.json(
-    { teams: await listTeams() },
+    { teams: await listTeams(undefined, organizationId) },
     { headers: noStore, status },
   );
 }
@@ -62,13 +62,14 @@ export async function handleTeamChange(
       {
         email: sessionResult.user.email,
         ipAddress: getClientIpAddress(request.headers),
+        organizationId: sessionResult.organizationId,
         userAgent: getRequestUserAgent(request.headers),
         userId: sessionResult.user.id,
       },
       () => readJsonBody(request),
     );
 
-    return await respondWithTeams();
+    return await respondWithTeams(sessionResult.organizationId);
   } catch (error) {
     if (error instanceof TeamError) {
       return NextResponse.json(

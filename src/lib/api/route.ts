@@ -144,6 +144,7 @@ export async function handleApi(
       email: principal.user.email,
       ipAddress: getClientIpAddress(request.headers),
       name: principal.user.name,
+      organizationId: principal.organizationId,
       userAgent: getRequestUserAgent(request.headers),
       userId: principal.user.id,
     },
@@ -168,7 +169,10 @@ export async function handleApi(
       category,
       ipAddress: context.actor.ipAddress,
       message: "Unexpected failure in an API request.",
-      metadata: { apiKeyId: principal.apiKey.id },
+      metadata: {
+        apiKeyId: principal.apiKey.id,
+        organizationId: principal.organizationId,
+      },
       path: getRequestPathname(request),
       userId: principal.user.id,
     });

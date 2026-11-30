@@ -47,6 +47,7 @@ export async function POST(request: Request) {
     return NextResponse.json(
       await authorizeDirectUpload({
         body: await request.json().catch(() => null),
+        organizationId: session.organizationId,
         request,
         userId: session.user.id,
       }),

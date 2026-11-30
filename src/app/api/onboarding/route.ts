@@ -12,7 +12,11 @@ export async function GET(request: Request) {
     return session;
   }
 
-  return NextResponse.json(await getOnboardingState(session.user.id));
+  return NextResponse.json(
+    await getOnboardingState(session.user.id, {
+      organizationId: session.organizationId,
+    }),
+  );
 }
 
 export async function POST(request: Request) {
@@ -44,7 +48,13 @@ export async function POST(request: Request) {
     );
   }
 
-  await setOnboardingDismissed(session.user.id, body.dismissed);
+  await setOnboardingDismissed(session.user.id, body.dismissed, {
+    organizationId: session.organizationId,
+  });
 
-  return NextResponse.json(await getOnboardingState(session.user.id));
+  return NextResponse.json(
+    await getOnboardingState(session.user.id, {
+      organizationId: session.organizationId,
+    }),
+  );
 }

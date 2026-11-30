@@ -4,7 +4,7 @@ import { loadRetryableDelivery } from "@/lib/email/deliveries";
 import { processDueDeliveries } from "@/lib/email/engine";
 import { emailErrorResponse, requireEmailSession } from "@/lib/email/http";
 import { resolveEmailAddresses } from "@/lib/services/email";
-import { getSettings } from "@/lib/settings";
+import { getOrganizationSettings } from "@/lib/settings";
 
 // Tries a waiting delivery again now, instead of at its next scheduled try.
 
@@ -21,7 +21,12 @@ export async function POST(request: Request, context: Context) {
   }
 
   const { id } = await context.params;
-  const delivery = await loadRetryableDelivery(session.user.id, id);
+  const delivery = await loadRetryableDelivery(
+    session.user.id,
+    id,
+    undefined,
+    session.organizationId,
+  );
 
   if (!delivery) {
     return NextResponse.json(
@@ -44,9 +49,17 @@ export async function POST(request: Request, context: Context) {
     const summary = await processDueDeliveries({
       limit: 1,
       onlyIds: [id],
-      resolveAddresses: () => resolveEmailAddresses(),
-      resolveOrganizationName: async () =>
-        (await getSettings()).organizationName,
+      resolveAddresses: (organizationId) =>
+        resolveEmailAddresses(
+          process.env,
+          organizationId ?? session.organizationId,
+        ),
+      resolveOrganizationName: async (organizationId) =>
+        (
+          await getOrganizationSettings(
+            organizationId ?? session.organizationId,
+          )
+        ).organizationName,
     });
 
     return NextResponse.json({ sent: summary.sent === 1, summary });

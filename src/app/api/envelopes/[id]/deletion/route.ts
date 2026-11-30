@@ -65,8 +65,13 @@ async function handle(
     if (action === "cancel") {
       const result = await cancelEnvelopeDeletion(
         id,
-        { actor, ipAddress, userAgent },
-        { database: getDb() },
+        {
+          actor,
+          ipAddress,
+          organizationId: session.organizationId,
+          userAgent,
+        },
+        { database: getDb(), organizationId: session.organizationId },
       );
 
       return NextResponse.json(result, { headers: NO_STORE, status: 200 });
@@ -77,8 +82,14 @@ async function handle(
     } | null;
     const result = await scheduleEnvelopeDeletion(
       id,
-      { actor, ipAddress, reason: body?.reason ?? null, userAgent },
-      { database: getDb() },
+      {
+        actor,
+        ipAddress,
+        organizationId: session.organizationId,
+        reason: body?.reason ?? null,
+        userAgent,
+      },
+      { database: getDb(), organizationId: session.organizationId },
     );
 
     return NextResponse.json(

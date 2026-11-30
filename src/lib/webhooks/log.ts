@@ -5,6 +5,7 @@ import {
   type DbExecutor,
 } from "../db/connection.ts";
 import { isoTime } from "../api/envelope-view.ts";
+import { getDefaultInstallOrganizationId } from "../organizations.ts";
 
 // The delivery log: what Settings shows per endpoint, what the API's
 // catch-up list returns, "Send again", and the daily cleanup.
@@ -42,43 +43,70 @@ const SUMMARY_COLUMNS = `
   delivered_at AS "deliveredAt"
 `;
 
-/** The newest deliveries to one endpoint. */
+/** The newest deliveries to one endpoint, strictly scoped by organisation. */
 export async function listEndpointDeliveries(
   endpointId: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<WebhookDeliverySummary[]> {
+  const orgId =
+    organizationId ?? (await getDefaultInstallOrganizationId(database));
+
+  if (!orgId) {
+    return [];
+  }
+
   return queryMany<WebhookDeliverySummary>(
     database,
     `
       SELECT ${SUMMARY_COLUMNS}
       FROM webhook_deliveries
-      WHERE endpoint_id = $1
+      WHERE endpoint_id = $1 AND organization_id = $2
       ORDER BY created_at DESC, id DESC
-      LIMIT $2
+      LIMIT $3
     `,
-    [endpointId, MAX_LOG_ROWS],
+    [endpointId, orgId, MAX_LOG_ROWS],
   );
 }
 
 /**
  * Puts a delivery back in line to be sent now, with a full set of tries.
  * What its last try got is cleared, so it no longer reads as delivered.
- * False when there is no such delivery or it is being sent this moment.
+ * False when there is no such delivery in this organisation or it is being
+ * sent this moment.
  */
 export async function resendWebhookDelivery(
   id: string,
   database: DbExecutor = getDb(),
-  now: number = Math.floor(Date.now() / 1000),
+  nowOrOrganizationId?: number | string,
+  organizationId?: string,
 ): Promise<boolean> {
+  const now =
+    typeof nowOrOrganizationId === "number"
+      ? nowOrOrganizationId
+      : Math.floor(Date.now() / 1000);
+  const explicitOrgId =
+    typeof nowOrOrganizationId === "string"
+      ? nowOrOrganizationId
+      : organizationId;
+  const orgId =
+    explicitOrgId ?? (await getDefaultInstallOrganizationId(database));
+
+  if (!orgId) {
+    return false;
+  }
+
   const result = await database.query(
     `
       UPDATE webhook_deliveries
       SET status = 'pending', attempts = 0, next_attempt_at = $2,
           locked_until = NULL, delivered_at = NULL, last_status_code = NULL,
           last_error = NULL, updated_at = $2
-      WHERE id = $1 AND (locked_until IS NULL OR locked_until <= $2)
+      WHERE id = $1
+        AND organization_id = $3
+        AND (locked_until IS NULL OR locked_until <= $2)
     `,
-    [id, now],
+    [id, now, orgId],
   );
 
   return (result.rowCount ?? 0) === 1;
@@ -134,11 +162,19 @@ export async function listApiWebhookDeliveries(
     type?: string;
   },
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<{ data: ApiWebhookDelivery[]; nextCursor: string | null } | null> {
   const after = query.cursor ? decodeCursor(query.cursor) : null;
 
   if (query.cursor && !after) {
     return null;
+  }
+
+  const orgId =
+    organizationId ?? (await getDefaultInstallOrganizationId(database));
+
+  if (!orgId) {
+    return { data: [], nextCursor: null };
   }
 
   const rows = await queryMany<
@@ -148,7 +184,8 @@ export async function listApiWebhookDeliveries(
     `
       SELECT ${SUMMARY_COLUMNS}, payload
       FROM webhook_deliveries
-      WHERE event_type <> 'webhook.test'
+      WHERE organization_id = $7
+        AND event_type <> 'webhook.test'
         AND ($1::bigint IS NULL OR created_at >= $1)
         AND ($2::text IS NULL OR status = $2)
         AND ($3::text IS NULL OR event_type = $3)
@@ -163,6 +200,7 @@ export async function listApiWebhookDeliveries(
       after?.createdAt ?? null,
       after?.id ?? null,
       query.limit + 1,
+      orgId,
     ],
   );
   const page = rows.slice(0, query.limit);
@@ -215,7 +253,20 @@ export async function deleteOldWebhookDeliveries(
 export async function getWebhookDeliveryEndpointId(
   id: string,
   database: DbExecutor = getDb(),
+  organizationId?: string,
 ): Promise<string | null> {
+  if (organizationId !== undefined) {
+    const row = await queryOne<{ endpointId: string }>(
+      database,
+      `SELECT endpoint_id AS "endpointId"
+       FROM webhook_deliveries
+       WHERE id = $1 AND organization_id = $2`,
+      [id, organizationId],
+    );
+
+    return row?.endpointId ?? null;
+  }
+
   const row = await queryOne<{ endpointId: string }>(
     database,
     `SELECT endpoint_id AS "endpointId" FROM webhook_deliveries WHERE id = $1`,
