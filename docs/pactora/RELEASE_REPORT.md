@@ -1,6 +1,7 @@
 # PACTORA 1.1.0 release report
 
-Released from `main` as tag `v1.1.0`. Test results: `BUILD_STATUS.md`.
+Release commit: `7fe1d6b` on `main`, the commit running in production and
+verified by CI. Release notes: `RELEASE_NOTES_v1.1.0.md`. Test results: `BUILD_STATUS.md`.
 Capabilities and evidence: `FEATURE_MATRIX.md`. Commercial guide:
 `COMMERCIAL_HANDOVER.md`. Dependencies: `LICENSE_AUDIT.md`. Security model:
 `/SECURITY.md`.
@@ -59,6 +60,12 @@ now also read as `OWNER_PROVISIONING_TOKEN`.
 
 ## Actions for the project owner (dashboard)
 
+0. **Publish the release.** GitHub → Releases → Draft a new release → tag
+   `v1.1.0`, target commit `7fe1d6b63e6129c112bb0b5f628963a89aecf967`, title
+   "PACTORA 1.1.0", body from `docs/pactora/RELEASE_NOTES_v1.1.0.md`. (This
+   session's GitHub access may not push tags or create releases.) Publishing
+   runs the Release artifacts workflow, which attaches the SBOM and signed
+   provenance.
 1. **Create the owner (2 minutes).** Vercel → Project `pactora` → Settings →
    Environment Variables → `SETUP_TOKEN` → reveal and copy. Open
    `https://pactora-indol.vercel.app/signup`, enter your name, email, a
