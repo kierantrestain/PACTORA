@@ -17,6 +17,7 @@ charges, seat limits, activation servers or licence checks.
 | First owner is created token-free where the deployment is access-protected or local; a second claim is refused (409 `owner_exists`) | Verified | e2e first step, `owner-provisioning.dbtest.ts` |
 | Ordinary sign-ups get role `user`, never administrator | Verified | e2e "log in" step (403 on admin APIs), `setup.dbtest.ts` |
 | Public deployments without an access gate cannot be claimed from the web; owner provisioned with `npm run owner:provision` or a provisioning token | Verified | `owner-provisioning.dbtest.ts`, e2e "install with no administrator" step |
+| On a public deployment the operator creates the owner at `/signup` with `OWNER_PROVISIONING_TOKEN`/`SETUP_TOKEN`; wrong or missing token refused | Verified, including on the live Vercel deployment | `owner-provisioning.test.ts`, `owner-provisioning.dbtest.ts`, `scripts/production-smoke.sh` |
 | Sign in, forgot password, reset, email verification pages | Verified | e2e (sign-up, verification, login steps); recovery shells |
 | Continue with Google / Microsoft sign-in (identity scopes only) | Built, not externally verified | `auth/oauth-providers.test.ts`; buttons appear only when client IDs are set |
 | Workspace invitations with copyable link, works without email | Verified | `invitations.dbtest.ts` |
@@ -62,7 +63,9 @@ charges, seat limits, activation servers or licence checks.
 
 | Capability | Status | Evidence |
 | --- | --- | --- |
-| Docker install: app + PostgreSQL + persistent private storage volume | See `BUILD_STATUS.md` for the recorded run | `Dockerfile`, `docker-compose.selfhost.yml` |
+| Docker install: app + PostgreSQL + persistent private storage volume + scheduler | Verified on every change in CI | `scripts/selfhost-verify.sh`, `.github/workflows/selfhost.yml` |
+| Owner provisioning inside the container, restart persistence, backup, restore into a new install (byte-identical document) | Verified | `scripts/selfhost-verify.sh`, `scripts/selfhost-backup.sh`, `scripts/selfhost-restore.sh` |
+| Responsive layouts: desktop, tablet (768 to 1023 px uses the scrolling navigation), phone | Verified | `e2e/workspace-header.spec.ts`, `docs/pactora/screenshots` (desktop, tablet, mobile, signing) |
 | Local disk or Vercel Blob storage | Verified | `services/storage/blob.test.ts`, e2e uses local disk |
 | Backup and restore, stable signing keys | Verified | `backup.dbtest.ts` |
 | No phone-home, activation or kill switch | Verified by review | `docs/pactora/licensing.md` |

@@ -236,9 +236,23 @@ before(async () => {
     },
     secure: false,
   });
-  await new Promise<void>((resolve) =>
-    server.listen(SMTP_PORT, "127.0.0.1", resolve),
-  );
+  // Accounts connect to "localhost", which some hosts (GitHub's runners
+  // among them) resolve to ::1 before 127.0.0.1. Listen on both where the
+  // machine has IPv6, and on IPv4 alone where it does not.
+  const listen = (host: string) =>
+    new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(SMTP_PORT, host, () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+
+  try {
+    await listen("::");
+  } catch {
+    await listen("127.0.0.1");
+  }
 });
 
 after(async () => {
