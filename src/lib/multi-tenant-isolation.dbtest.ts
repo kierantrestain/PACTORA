@@ -63,16 +63,12 @@ import {
 import { getRegistrationView } from "./owner-provisioning.ts";
 import { listPeople, setPersonRole } from "./people.ts";
 import { runRetentionSweep } from "./retention.ts";
-import {
-  createEmailService,
-  type TransactionalEmailMessage,
-} from "./services/email.ts";
+import type { TransactionalEmailMessage } from "./services/email.ts";
 import { createStorageService, type StorageService } from "./services/storage.ts";
 import { listSystemAuditEvents } from "./services/system-audit.ts";
 import {
   evaluateSignupRequest,
   getOrganizationBranding,
-  getOrganizationSettings,
   getPublicAuthBranding,
   invalidateSettingsCache,
   saveOrganizationSettings,
