@@ -9,7 +9,7 @@
 - Candidate source version `1.0.0-rc.1`.
 - [Earlier release audit](COMMERCIAL-RELEASE-AUDIT.md) and [product licensing policy](PRODUCT-LICENSING.md).
 
-[Existing notices](THIRD_PARTY_NOTICES.md), [CycloneDX inventory](sbom.cdx.json) and [npm lockfile](package-lock.json). SignuDoc 0.9.2 provenance and notices for fonts and PDF.js are documented in the existing ledger.
+[Existing notices](THIRD_PARTY_NOTICES.md), [CycloneDX inventory](sbom.cdx.json) and [npm lockfile](package-lock.json). [SignuDoc 0.9.2 upstream MIT licence](https://github.com/NYLLON-SOFTWARE/SignuDoc/blob/4719e6ece6690e015304522cc1c7ebecf25a5484/LICENSE), provenance and notices for fonts and PDF.js are documented in the existing ledger.
 
 ## Commercial distribution permissions
 
@@ -17,7 +17,7 @@
 | --- | --- | --- | --- | --- | --- |
 | NO | NO | NO | NO | NO | NO |
 
-Vercel must clarify the grant covering botid 1.5.13 for the intended release models, or engineering must remove it from the shipped client and server bundles. The pinned archive contains no declared licence or top-level licence text, and the listed upstream repository returned 404. Engineering must reconcile the release SBOM, PDF components and fonts against the actual bundle and verify libvips notices and LGPL fulfilment for the shipped native binaries.
+Vercel must clarify the grant covering botid 1.5.13 for the intended release models, or engineering must remove it from the shipped client and server bundles. The pinned archive contains no declared licence or top-level licence text, and the listed upstream repository returned 404. The [Vercel BotID documentation](https://vercel.com/docs/botid) confirms hosted product availability but does not specify a redistribution licence for the npm archive. Engineering must reconcile the release SBOM, PDF components and fonts against the actual bundle and verify libvips notices and LGPL fulfilment for the shipped native binaries.
 
 ## Pinned npm archive evidence
 
