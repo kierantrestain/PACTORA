@@ -11,6 +11,8 @@
 
 [Existing notices](THIRD_PARTY_NOTICES.md), [CycloneDX inventory](sbom.cdx.json) and [npm lockfile](package-lock.json). [SignuDoc 0.9.2 upstream MIT licence](https://github.com/NYLLON-SOFTWARE/SignuDoc/blob/4719e6ece6690e015304522cc1c7ebecf25a5484/LICENSE), provenance and notices for fonts and PDF.js are documented in the existing ledger.
 
+[Installed npm licence evidence](NPM-LICENCE-EVIDENCE.md) records 239 package and version entries, including local notice hashes and packages absent from the audit installation.
+
 ## Commercial distribution permissions
 
 | Hosted SaaS | Paid licence | Private deployment | White-label | Required notices | Overall |
