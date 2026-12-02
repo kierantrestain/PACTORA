@@ -14,9 +14,7 @@ imported at release 0.9.2 with its full Git history.
 - **Notice:** retained in `LICENSE`. Every file that came from SignuDoc
   remains available under the MIT terms it was published with.
 
-A machine-readable inventory of every npm dependency, with versions and
-licenses, is kept in `sbom.cdx.json` (CycloneDX). Regenerate it with
-`npm run sbom`.
+The checked-in `sbom.cdx.json` is an npm dependency inventory in CycloneDX format. Regenerate it with `npm run sbom` and reconcile it with the actual release artifact as described in the [commercial licence audit](COMMERCIAL-LICENCE-AUDIT.md).
 
 ## Bundled third-party assets
 
@@ -69,3 +67,7 @@ licenses, is kept in `sbom.cdx.json` (CycloneDX). Regenerate it with
 
 - Include this file and the referenced license texts in release archives and other redistributions of the repository contents.
 - If additional third-party assets are vendored into the repository later, add them here alongside their license texts.
+
+## Forge
+
+PACTORA uses the BSD 3-Clause option for node-forge 1.4.3. The [original licence notice](LICENSES/node-forge-1.4.3.txt) contains both upstream options and copyright notices.
